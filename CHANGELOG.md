@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.9.5] — 2026-12-02
+
+Contract artifacts regenerated under stapel-core 0.100.0; floor raised.
+
 ## [0.9.4] — 2026-11-20
 
 Patch. No migration. Requires stapel-core >= 0.99.5.

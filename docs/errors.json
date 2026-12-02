@@ -241,6 +241,14 @@
     "owner": "stapel_core"
   },
   {
+    "code": "error.403.delegation_scope",
+    "status": 403,
+    "params": [],
+    "remediation": "bug",
+    "en": "This delegated access does not cover this request",
+    "owner": "stapel_core"
+  },
+  {
     "code": "error.403.forbidden",
     "status": 403,
     "params": [],
