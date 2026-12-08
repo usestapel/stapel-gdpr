@@ -173,6 +173,23 @@ class TestFailedDeleteIsRetried:
 
 
 @pytest.mark.django_db
+def test_a_previous_release_insert_without_the_new_columns_succeeds(user):
+    """N-1: the old model's INSERT names none of the cleanup columns."""
+    from django.db import connection
+
+    table = DataExportRequest._meta.db_table
+    with connection.cursor() as cur:
+        cur.execute(
+            f"INSERT INTO {table} (user_id, status, expected_services, is_partial, "
+            "missing_services, created_at, deadline) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            [user.pk.hex, "pending", "[]", False, "[]", timezone.now(), timezone.now()],
+        )
+    row = DataExportRequest.objects.get()
+    assert row.cleanup_pending is False
+    assert row.cleanup_attempts == 0
+
+
+@pytest.mark.django_db
 class TestDownloadKeepsAnUndeletedArchive:
     def test_served_archive_that_fails_to_delete_stays_pending(
         self, authed_client, user, flaky_store,
@@ -263,6 +280,93 @@ class TestReconciliation:
         req.refresh_from_db()
         assert req.archive_path is None
         assert not export_store.export_storage().exists(key)
+
+    def test_an_assembly_committing_mid_reconcile_keeps_its_archive(
+        self, user, flaky_store, monkeypatch,
+    ):
+        """The worker saves the ZIP first and commits READY + key later. That
+        commit lands right after reconciliation's first request query."""
+        from django.db import connection
+
+        cid = str(uuid.uuid4())
+        req = DataExportRequest.objects.create(
+            user_id=user.pk,
+            correlation_id=cid,
+            status=DataExportRequest.STATUS_ASSEMBLING,
+            deadline=timezone.now(),
+        )
+        key = _store_archive(cid, req.pk)
+
+        state = {"armed": False}
+        real_list = export_store.list_archive_keys
+
+        def list_then_arm():
+            keys = real_list()
+            state["armed"] = True
+            return keys
+
+        def commit_ready_after_first_select(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if state["armed"] and sql.lstrip().upper().startswith("SELECT") \
+                    and "gdpr_dataexportrequest" in sql:
+                state["armed"] = False
+                DataExportRequest.objects.filter(pk=req.pk).update(
+                    status=DataExportRequest.STATUS_READY, archive_path=key,
+                )
+            return result
+
+        monkeypatch.setattr(export_store, "list_archive_keys", list_then_arm)
+        with connection.execute_wrapper(commit_ready_after_first_select):
+            reconcile_export_store()
+
+        assert state["armed"] is False  # the interleaving really happened
+        req.refresh_from_db()
+        assert req.status == DataExportRequest.STATUS_READY
+        assert export_store.export_storage().exists(key)
+
+    def test_foreign_and_malformed_keys_survive(self, user, flaky_store):
+        storage = export_store.export_storage()
+        cid = str(uuid.uuid4())
+        req = DataExportRequest.objects.create(
+            user_id=user.pk,
+            correlation_id=cid,
+            status=DataExportRequest.STATUS_EXPIRED,
+            deadline=timezone.now(),
+        )
+        survivors = [
+            storage.save("exports/notes.txt", ContentFile(b"foreign")),
+            storage.save(f"exports/{cid}/report.pdf", ContentFile(b"foreign")),
+            storage.save(f"exports/{cid}/export_{req.pk}.zip.bak", ContentFile(b"x")),
+            storage.save(f"exports/not-a-uuid/export_{req.pk}.zip", ContentFile(b"x")),
+            storage.save(f"exports/{cid}/nested/export_{req.pk}.zip", ContentFile(b"x")),
+            # Archive-shaped, but the id is not the retired request's.
+            storage.save(f"exports/{cid}/export_{req.pk + 1000}.zip", ContentFile(b"x")),
+            # Archive-shaped, but no request row at all.
+            _store_archive(),
+        ]
+
+        assert reconcile_export_store() == 0
+        for key in survivors:
+            assert storage.exists(key), key
+
+    def test_a_collision_suffixed_archive_of_a_retired_request_is_deleted(
+        self, user, flaky_store,
+    ):
+        cid = str(uuid.uuid4())
+        req = DataExportRequest.objects.create(
+            user_id=user.pk,
+            correlation_id=cid,
+            status=DataExportRequest.STATUS_EXPIRED,
+            deadline=timezone.now(),
+        )
+        first = _store_archive(cid, req.pk)
+        second = _store_archive(cid, req.pk)
+        assert second != first  # the store appended a suffix
+
+        assert reconcile_export_store() == 2
+        storage = export_store.export_storage()
+        assert not storage.exists(first)
+        assert not storage.exists(second)
 
     def test_an_unlistable_store_deletes_nothing(self, user, flaky_store, monkeypatch):
         def refuse(*args, **kwargs):

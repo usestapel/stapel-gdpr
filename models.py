@@ -69,8 +69,10 @@ class DataExportRequest(models.Model):
     # gone (delete failed or exists() errored). archive_path keeps the key
     # until a retry sees it deleted or absent; purge_expired_exports retries
     # at cleanup_next_attempt_at with exponential backoff.
-    cleanup_pending         = models.BooleanField(default=False, db_index=True)
-    cleanup_attempts        = models.PositiveIntegerField(default=0)
+    # db_default: a pod still on the previous release inserts rows without
+    # these columns, and the database must fill them in.
+    cleanup_pending         = models.BooleanField(default=False, db_default=False)
+    cleanup_attempts        = models.PositiveIntegerField(default=0, db_default=0)
     cleanup_next_attempt_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:

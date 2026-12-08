@@ -2,8 +2,9 @@
 
 ## [0.9.6] — 2026-12-09
 
-Patch. One additive migration (`0007_export_cleanup_pending`: three columns
-with defaults, no backfill). Hosts on celery beat pick up the new schedule
+Patch. One additive migration (`0007_export_cleanup_pending`: three columns,
+no backfill; the NOT NULL ones carry a database default, so pods still on
+0.9.5 keep inserting rows during a rolling deploy). Hosts on celery beat pick up the new schedule
 entry through `get_gdpr_beat_schedule()`; cron hosts add
 `stapel_gdpr.tasks.reconcile_export_store` (daily).
 
@@ -22,12 +23,16 @@ entry through `get_gdpr_beat_schedule()`; cron hosts add
   every failure logged at ERROR).
 - New `reconcile_export_store` task (beat entry
   `gdpr-export-store-reconcile`, daily 04:30 UTC): flags retired rows that
-  still name a key, and deletes archive keys no row names unless their
-  request is still assembling. It also removes archives earlier releases
-  orphaned this way. A store that cannot be listed is logged, never treated
-  as empty.
+  still name a key, and deletes a store key only when it has exactly the
+  archive-key shape (`exports/<uuid4>/export_<id>[_<suffix>].zip`), belongs
+  to an existing retired (expired or downloaded) request, and no row names
+  it. Foreign files, malformed keys, keys of live or in-progress requests
+  and keys with no request row are never touched. It also removes archives
+  earlier releases orphaned this way. A store that cannot be listed is
+  logged, never treated as empty.
 - `export_store.remove_archive` returns `deleted` / `absent` / `failed`;
-  `export_store.list_archive_keys` lists the archive prefix.
+  `export_store.list_archive_keys` lists the archive prefix;
+  `export_store.parse_archive_key` recognises an archive key.
   `delete_archive` keeps its boolean result.
 
 ## [0.9.5] — 2026-12-02

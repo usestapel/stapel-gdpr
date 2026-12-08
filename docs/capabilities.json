@@ -202,7 +202,7 @@
       "name": "reconcile_export_store",
       "kind": "gate_function",
       "path": "stapel_gdpr.tasks.reconcile_export_store",
-      "intent": "Daily Celery task that compares the export store with DataExportRequest rows: flags retired rows that still name a key for retry, and deletes archive keys no row names (unless their request is still assembling). Wire it via get_gdpr_beat_schedule: it is what finds a personal-data archive whose key was forgotten, which no row-driven purge can see."
+      "intent": "Daily Celery task that compares the export store with DataExportRequest rows: flags retired rows that still name a key for retry, and deletes a store key only when it is archive-shaped, belongs to a known retired request and no row names it (foreign files, malformed keys and live or in-progress archives are never touched). Wire it via get_gdpr_beat_schedule: it is what finds a personal-data archive whose key was forgotten, which no row-driven purge can see."
     },
     {
       "name": "run_data_export",

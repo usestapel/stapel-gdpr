@@ -192,10 +192,18 @@ def reconcile_export_store() -> int:
 
     * DB -> store: a retired request (expired or download spent) that still
       names a key is flagged ``cleanup_pending`` so the purge retries it.
-    * store -> DB: an archive key no request row names is deleted, unless
-      the request its path names (``exports/<correlation_id>/...``) is still
-      being assembled. This finds archives whose key was forgotten — the
-      ones released before 0.9.6 forgot on a failed delete.
+    * store -> DB: a key is deleted only when it has exactly the
+      :func:`~stapel_gdpr.export_store.archive_key` shape
+      (``exports/<uuid4>/export_<id>[_<suffix>].zip``), its correlation id
+      and id belong to a retired request, and no row names it. Anything
+      else in the store — a foreign file, a malformed key, an archive of a
+      live or in-progress request, a request with no row — is left alone.
+      This finds archives whose key was forgotten (releases before 0.9.6
+      forgot it on a failed delete).
+
+    The retired set is read before the named set: a request is retired for
+    good, while one that turns READY between the reads has already committed
+    its key, which the later read then sees.
 
     Returns the number of archives deleted plus rows flagged. A store that
     cannot be listed is logged and skipped, never read as empty.
@@ -219,24 +227,27 @@ def reconcile_export_store() -> int:
         logger.error('GDPR export store reconciliation could not list the store: %s', e)
         return flagged
 
-    named = set(
-        DataExportRequest.objects.filter(archive_path__in=keys)
-        .values_list('archive_path', flat=True)
+    candidates = {}
+    for key in keys:
+        parsed = export_store.parse_archive_key(key)
+        if parsed is not None:
+            candidates[key] = parsed
+    if not candidates:
+        return flagged
+
+    retired_ids = set(
+        DataExportRequest.objects.filter(retired)
+        .filter(correlation_id__in={cid for cid, _ in candidates.values()})
+        .values_list('correlation_id', 'pk')
     )
-    in_progress = set(
-        DataExportRequest.objects.filter(status__in=[
-            DataExportRequest.STATUS_PENDING,
-            DataExportRequest.STATUS_PROCESSING,
-            DataExportRequest.STATUS_ASSEMBLING,
-        ]).exclude(correlation_id=None).values_list('correlation_id', flat=True)
+    named = set(
+        DataExportRequest.objects.filter(archive_path__in=list(candidates))
+        .values_list('archive_path', flat=True)
     )
 
     deleted = 0
-    for key in keys:
-        if key in named:
-            continue
-        parts = key.split('/')
-        if len(parts) >= 3 and parts[1] in in_progress:
+    for key, (cid, request_id) in candidates.items():
+        if key in named or (cid, request_id) not in retired_ids:
             continue
         outcome = export_store.remove_archive(key)
         if outcome == export_store.REMOVAL_DELETED:

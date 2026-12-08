@@ -68,6 +68,7 @@ the email and the click.
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -91,6 +92,7 @@ __all__ = [
     "list_archive_keys",
     "open_archive",
     "open_archive_for_last_read",
+    "parse_archive_key",
     "remove_archive",
     "secure_mkdir",
     "staging_root",
@@ -241,6 +243,27 @@ def archive_key(correlation_id: str, request_id) -> str:
     at something addressable — not the thing keeping the archive private.
     """
     return f"{ARCHIVE_PREFIX}/{correlation_id}/export_{request_id}.zip"
+
+
+#: What :func:`archive_key` produces, plus the ``_<suffix>`` a store's
+#: ``get_available_name`` may append on a name collision.
+_ARCHIVE_KEY_RE = re.compile(
+    rf"^{ARCHIVE_PREFIX}/"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/"
+    r"export_([0-9]+)(?:_[A-Za-z0-9]+)?\.zip$"
+)
+
+
+def parse_archive_key(key: str) -> Optional[tuple[str, int]]:
+    """``(correlation_id, request_id)`` of an archive key, or None.
+
+    None for anything :func:`archive_key` could not have produced — the
+    reconciliation never touches such a key.
+    """
+    match = _ARCHIVE_KEY_RE.match(key or "")
+    if match is None:
+        return None
+    return match.group(1), int(match.group(2))
 
 
 def _is_legacy_path(stored: str) -> bool:
