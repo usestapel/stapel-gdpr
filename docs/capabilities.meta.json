@@ -70,7 +70,7 @@
     },
     "purge_expired_exports": {
       "kind": "gate_function",
-      "intent": "Hourly Celery task that deletes export ZIPs whose download window closed or whose single-use token was already spent. Wire it via get_gdpr_beat_schedule: without it every export archive — a complete personal-data dump per user — stays on the filesystem forever, which is exactly the retention gap the audit found."
+      "intent": "Hourly Celery task that deletes export ZIPs whose download window closed or whose single-use token was already spent, and retries (with backoff) every deletion the store did not confirm. Wire it via get_gdpr_beat_schedule: without it every export archive — a complete personal-data dump per user — stays on the filesystem forever, which is exactly the retention gap the audit found."
     },
     "sweep_deletion_deadlines": {
       "kind": "gate_function",
@@ -78,7 +78,11 @@
     },
     "expire_export": {
       "kind": "gate_function",
-      "intent": "Expire one export request: delete its archive from disk and drop its token. Shared by the download view (a token spent after the window) and purge_expired_exports, so 'expired' means the ZIP is gone on both paths. Call it directly only to retire one specific request out of band."
+      "intent": "Expire one export request: revoke its token at once, then delete its archive from the export store. The key is dropped only when the store confirms the object deleted or absent; a failed or unprovable delete leaves the row cleanup_pending for purge_expired_exports to retry with backoff. Shared by the download view (a token spent after the window) and purge_expired_exports. Call it directly only to retire one specific request out of band."
+    },
+    "reconcile_export_store": {
+      "kind": "gate_function",
+      "intent": "Daily Celery task that compares the export store with DataExportRequest rows: flags retired rows that still name a key for retry, and deletes archive keys no row names (unless their request is still assembling). Wire it via get_gdpr_beat_schedule: it is what finds a personal-data archive whose key was forgotten, which no row-driven purge can see."
     },
     "probe_data_owners": {
       "kind": "gate_function",

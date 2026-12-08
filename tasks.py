@@ -14,6 +14,7 @@ Without it every job is a core :class:`~stapel_core.background.InlineTask`:
 sweeps are run from cron.
 """
 import logging
+from datetime import timedelta
 
 from django.utils import timezone
 
@@ -58,45 +59,100 @@ def sweep_pending_exports():
     gdpr_orchestrator.sweep_deadlines()
 
 
-def expire_export(req) -> None:
-    """Mark one export expired and delete its archive from the export store.
+#: Retry spacing for an archive whose deletion is unconfirmed:
+#: base * 2**(attempts-1), capped. Retries never stop — the archive is a
+#: personal-data dump — but every failure is logged at ERROR.
+CLEANUP_BACKOFF_BASE = timedelta(minutes=15)
+CLEANUP_BACKOFF_CAP = timedelta(hours=24)
 
-    Shared by the download view (a token spent too late) and the scheduled
-    purge, so an expired export means "the ZIP is gone" in both paths. Goes
-    through :mod:`stapel_gdpr.export_store`, so it removes the object
-    wherever the store actually is — including from the process that did not
-    write it, which a bare ``os.remove`` of an absolute path never could.
+
+def _cleanup_backoff(attempts: int) -> timedelta:
+    """Delay before retry number *attempts* + 1 of an archive deletion."""
+    exponent = min(max(attempts - 1, 0), 16)
+    return min(CLEANUP_BACKOFF_BASE * (2 ** exponent), CLEANUP_BACKOFF_CAP)
+
+
+def _retire_archive(req, stored: str) -> str:
+    """Delete *stored* and record the outcome on *req*'s row.
+
+    The key is forgotten only when the store confirmed the object deleted or
+    absent. Otherwise the row keeps it, is flagged ``cleanup_pending`` and
+    gets its next attempt time, so a later purge retries instead of leaving
+    an archive nobody can find. Returns the ``export_store.REMOVAL_*``
+    outcome.
     """
     from . import export_store
     from .models import DataExportRequest
 
-    stored = req.archive_path
-    if stored and not export_store.delete_archive(stored):
-        if export_store.stored_archive_exists(stored):
-            logger.error('Failed to delete expired GDPR archive [request=%s key=%s]',
-                         req.pk, stored)
+    outcome = export_store.remove_archive(stored)
+    rows = DataExportRequest.objects.filter(pk=req.pk, archive_path=stored)
+    if outcome == export_store.REMOVAL_FAILED:
+        attempts = (req.cleanup_attempts or 0) + 1
+        rows.update(
+            cleanup_pending=True,
+            cleanup_attempts=attempts,
+            cleanup_next_attempt_at=timezone.now() + _cleanup_backoff(attempts),
+        )
+        logger.error(
+            'GDPR archive deletion unconfirmed, will retry '
+            '[request=%s key=%s attempt=%s]', req.pk, stored, attempts,
+        )
+    else:
+        rows.update(
+            archive_path=None,
+            cleanup_pending=False,
+            cleanup_next_attempt_at=None,
+        )
+    return outcome
+
+
+def expire_export(req) -> None:
+    """Retire one export: revoke its download, then delete its archive.
+
+    Shared by the download view (a token spent too late) and the scheduled
+    purge. The revocation does not depend on the deletion: the token and the
+    READY status go at once. The archive key stays on the row until the
+    export store confirms the object deleted or absent; a failed or
+    unprovable delete leaves the row ``cleanup_pending`` for the retry pass
+    of :func:`purge_expired_exports`.
+    """
+    from .models import DataExportRequest
+
     DataExportRequest.objects.filter(pk=req.pk).update(
         status=DataExportRequest.STATUS_EXPIRED,
-        archive_path=None,
         download_token=None,
         download_token_hash=None,
     )
+    stored = req.archive_path
+    if not stored:
+        return
+    next_at = req.cleanup_next_attempt_at
+    if req.cleanup_pending and next_at and next_at > timezone.now():
+        return  # backing off; the retry pass owns it
+    _retire_archive(req, stored)
 
 
 @background_task()
 def purge_expired_exports() -> int:
-    """Delete export archives whose download window closed. Returns the count.
+    """Retire exports whose download window closed. Returns the count.
 
     Archives used to be written to the local filesystem and left there: a
     complete personal-data dump per user, kept forever, with a token that
     stayed valid for a week. Retention has to be enforced by something that
     runs, so this is a scheduled task with a number in the log rather than a
     sentence in the docs.
+
+    The count is the requests retired in this run plus the archives a retry
+    confirmed gone. An archive whose deletion fails keeps its key and is
+    retried here with backoff until the store confirms it.
     """
+    from django.db.models import Q
+
     from .models import DataExportRequest
 
+    now = timezone.now()
     stale = DataExportRequest.objects.filter(
-        download_expires_at__lte=timezone.now(),
+        download_expires_at__lte=now,
     ).exclude(status=DataExportRequest.STATUS_EXPIRED)
 
     purged = 0
@@ -108,14 +164,88 @@ def purge_expired_exports() -> int:
     # record of the request, the ZIP does not.
     orphans = DataExportRequest.objects.filter(
         download_consumed_at__isnull=False,
+        cleanup_pending=False,
     ).exclude(archive_path=None)
     for req in orphans:
         expire_export(req)
         purged += 1
 
+    from . import export_store
+
+    due = DataExportRequest.objects.filter(cleanup_pending=True).filter(
+        Q(cleanup_next_attempt_at__isnull=True) | Q(cleanup_next_attempt_at__lte=now),
+    ).exclude(archive_path=None)
+    for req in due:
+        if _retire_archive(req, req.archive_path) != export_store.REMOVAL_FAILED:
+            purged += 1
+
     if purged:
         logger.info('GDPR export purge: %s archives removed', purged)
     return purged
+
+
+@background_task()
+def reconcile_export_store() -> int:
+    """Compare the export store with the request rows; delete what nobody owns.
+
+    Daily. Two directions:
+
+    * DB -> store: a retired request (expired or download spent) that still
+      names a key is flagged ``cleanup_pending`` so the purge retries it.
+    * store -> DB: an archive key no request row names is deleted, unless
+      the request its path names (``exports/<correlation_id>/...``) is still
+      being assembled. This finds archives whose key was forgotten — the
+      ones released before 0.9.6 forgot on a failed delete.
+
+    Returns the number of archives deleted plus rows flagged. A store that
+    cannot be listed is logged and skipped, never read as empty.
+    """
+    from django.db.models import Q
+
+    from . import export_store
+    from .models import DataExportRequest
+
+    retired = (
+        Q(status=DataExportRequest.STATUS_EXPIRED)
+        | Q(download_consumed_at__isnull=False)
+    )
+    flagged = DataExportRequest.objects.filter(retired, cleanup_pending=False).exclude(
+        archive_path=None,
+    ).update(cleanup_pending=True, cleanup_next_attempt_at=timezone.now())
+
+    try:
+        keys = export_store.list_archive_keys()
+    except Exception as e:  # noqa: BLE001 - an unlistable store is reported, not emptied
+        logger.error('GDPR export store reconciliation could not list the store: %s', e)
+        return flagged
+
+    named = set(
+        DataExportRequest.objects.filter(archive_path__in=keys)
+        .values_list('archive_path', flat=True)
+    )
+    in_progress = set(
+        DataExportRequest.objects.filter(status__in=[
+            DataExportRequest.STATUS_PENDING,
+            DataExportRequest.STATUS_PROCESSING,
+            DataExportRequest.STATUS_ASSEMBLING,
+        ]).exclude(correlation_id=None).values_list('correlation_id', flat=True)
+    )
+
+    deleted = 0
+    for key in keys:
+        if key in named:
+            continue
+        parts = key.split('/')
+        if len(parts) >= 3 and parts[1] in in_progress:
+            continue
+        outcome = export_store.remove_archive(key)
+        if outcome == export_store.REMOVAL_DELETED:
+            deleted += 1
+            logger.warning('GDPR export store: deleted unowned archive [key=%s]', key)
+        elif outcome == export_store.REMOVAL_FAILED:
+            logger.error('GDPR export store: could not delete unowned archive [key=%s]', key)
+
+    return deleted + flagged
 
 
 @background_task()
@@ -379,6 +509,10 @@ def get_gdpr_beat_schedule() -> dict:
         'gdpr-export-archive-purge': {
             'task': 'stapel_gdpr.tasks.purge_expired_exports',
             'schedule': crontab(minute=15),         # every hour at :15
+        },
+        'gdpr-export-store-reconcile': {
+            'task': 'stapel_gdpr.tasks.reconcile_export_store',
+            'schedule': crontab(hour=4, minute=30),  # daily at 04:30 UTC
         },
         'gdpr-deletion-deadline-sweep': {
             'task': 'stapel_gdpr.tasks.sweep_deletion_deadlines',

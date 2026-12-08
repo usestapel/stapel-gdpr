@@ -327,9 +327,12 @@ class DataExportDownloadView(GDPRAPIView):
         # POSIX keeps the inode alive for this handle, and an object store
         # serves the already-open body — so the response still streams while
         # the archive stops existing for everyone else.
+        # The key is dropped only once the store confirms the object gone; an
+        # unconfirmed delete stays on the row for the purge to retry.
+        from .tasks import _retire_archive
+
         handle = export_store.open_archive_for_last_read(stored)
-        export_store.delete_archive(stored)
-        DataExportRequest.objects.filter(pk=export_req.pk).update(archive_path=None)
+        _retire_archive(export_req, stored)
 
         response = FileResponse(
             handle,

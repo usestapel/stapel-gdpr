@@ -176,6 +176,7 @@ class TestMiscTasks:
             # a statutory one nobody is told about.
             "gdpr-data-owner-probe",
             "gdpr-dsar-deadline-sweep",
+            "gdpr-export-store-reconcile",
         }
         for entry in schedule.values():
             assert entry["task"].startswith("stapel_gdpr.tasks.")

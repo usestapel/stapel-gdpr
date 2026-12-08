@@ -88,8 +88,10 @@ __all__ = [
     "export_root_is_explicit",
     "export_storage",
     "export_storage_is_shared",
+    "list_archive_keys",
     "open_archive",
     "open_archive_for_last_read",
+    "remove_archive",
     "secure_mkdir",
     "staging_root",
     "stored_archive_exists",
@@ -294,27 +296,71 @@ def open_archive_for_last_read(stored: str):
     return spool
 
 
+#: :func:`remove_archive` outcomes. Only DELETED and ABSENT let a caller
+#: forget the key; FAILED means the object may still be there.
+REMOVAL_DELETED = "deleted"
+REMOVAL_ABSENT = "absent"
+REMOVAL_FAILED = "failed"
+
+
+def remove_archive(stored: Optional[str]) -> str:
+    """Remove the archive and say what is known afterwards.
+
+    Returns :data:`REMOVAL_DELETED` (it was there and is gone),
+    :data:`REMOVAL_ABSENT` (the store positively answered "not there") or
+    :data:`REMOVAL_FAILED` (an error on ``exists`` or ``delete``, or the
+    object survived the delete). An error is never read as absence: the
+    caller keeps the key and retries. Never raises.
+    """
+    if not stored:
+        return REMOVAL_ABSENT
+    if _is_legacy_path(stored):
+        try:
+            os.remove(stored)
+        except FileNotFoundError:
+            return REMOVAL_ABSENT
+        except OSError:
+            return REMOVAL_FAILED
+        return REMOVAL_DELETED
+    try:
+        storage = export_storage()
+        if not storage.exists(stored):
+            return REMOVAL_ABSENT
+        storage.delete(stored)
+        if storage.exists(stored):
+            return REMOVAL_FAILED
+    except Exception:  # noqa: BLE001 - any backend error means "not proven gone"
+        return REMOVAL_FAILED
+    return REMOVAL_DELETED
+
+
 def delete_archive(stored: Optional[str]) -> bool:
     """Remove the archive. Returns whether anything was deleted.
 
-    Never raises: both callers (the download view serving its last byte and
-    the retention sweep) must carry on when the object is already gone.
+    Never raises. ``False`` mixes "already gone" with "could not delete";
+    callers that must tell them apart use :func:`remove_archive`.
     """
-    if not stored:
-        return False
-    try:
-        if _is_legacy_path(stored):
-            if os.path.exists(stored):
-                os.remove(stored)
-                return True
-            return False
-        storage = export_storage()
-        if storage.exists(stored):
-            storage.delete(stored)
-            return True
-    except (OSError, ValueError, NotImplementedError):
-        return False
-    return False
+    return remove_archive(stored) == REMOVAL_DELETED
+
+
+def list_archive_keys() -> list[str]:
+    """Every key under the archive prefix of the export store.
+
+    Raises when the store cannot be listed: an unreadable store is not an
+    empty one. A prefix that does not exist yet lists as empty.
+    """
+    storage = export_storage()
+    keys: list[str] = []
+    pending = [ARCHIVE_PREFIX]
+    while pending:
+        prefix = pending.pop()
+        try:
+            dirs, files = storage.listdir(prefix)
+        except FileNotFoundError:
+            continue
+        keys.extend(f"{prefix}/{name}" for name in files)
+        pending.extend(f"{prefix}/{name}" for name in dirs)
+    return sorted(keys)
 
 
 def save_archive(key: str, source: Path) -> str:

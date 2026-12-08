@@ -65,6 +65,13 @@ class DataExportRequest(models.Model):
     deadline            = models.DateTimeField()        # created_at + 24 h
     download_expires_at = models.DateTimeField(null=True, blank=True)  # + DOWNLOAD_TTL_HOURS
     error               = models.TextField(null=True, blank=True)
+    # The download is retired but the store has not confirmed the archive is
+    # gone (delete failed or exists() errored). archive_path keeps the key
+    # until a retry sees it deleted or absent; purge_expired_exports retries
+    # at cleanup_next_attempt_at with exponential backoff.
+    cleanup_pending         = models.BooleanField(default=False, db_index=True)
+    cleanup_attempts        = models.PositiveIntegerField(default=0)
+    cleanup_next_attempt_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         app_label = 'gdpr'

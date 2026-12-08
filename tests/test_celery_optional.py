@@ -18,6 +18,7 @@ NAMES = {
     "run_data_export": "stapel_gdpr.tasks.run_data_export",
     "sweep_pending_exports": "stapel_gdpr.tasks.sweep_pending_exports",
     "purge_expired_exports": "stapel_gdpr.tasks.purge_expired_exports",
+    "reconcile_export_store": "stapel_gdpr.tasks.reconcile_export_store",
     "sweep_deletion_deadlines": "stapel_gdpr.tasks.sweep_deletion_deadlines",
     "probe_data_owners": "stapel_gdpr.tasks.probe_data_owners",
     "sweep_dsar_deadlines": "stapel_gdpr.tasks.sweep_dsar_deadlines",

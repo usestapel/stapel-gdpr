@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.9.6] — 2026-12-09
+
+Patch. One additive migration (`0007_export_cleanup_pending`: three columns
+with defaults, no backfill). Hosts on celery beat pick up the new schedule
+entry through `get_gdpr_beat_schedule()`; cron hosts add
+`stapel_gdpr.tasks.reconcile_export_store` (daily).
+
+### Fixed — a failed archive deletion no longer orphans the archive
+
+- `expire_export` and the download view nulled `archive_path` and marked the
+  request EXPIRED even when the store delete failed. The purge skips EXPIRED
+  rows and its consumed-orphan pass needs a key, so a personal-data archive
+  stayed in the store with nothing left that knew its key.
+- The token is revoked and the status set at once, independent of the
+  delete. The key is dropped only when the store confirms the object deleted
+  or absent; an error from `exists()` or `delete()` is not read as absence.
+  Otherwise the row is `cleanup_pending` with `cleanup_attempts` and
+  `cleanup_next_attempt_at`, and `purge_expired_exports` retries it with
+  exponential backoff (15 min doubling, capped at 24 h, never abandoned;
+  every failure logged at ERROR).
+- New `reconcile_export_store` task (beat entry
+  `gdpr-export-store-reconcile`, daily 04:30 UTC): flags retired rows that
+  still name a key, and deletes archive keys no row names unless their
+  request is still assembling. It also removes archives earlier releases
+  orphaned this way. A store that cannot be listed is logged, never treated
+  as empty.
+- `export_store.remove_archive` returns `deleted` / `absent` / `failed`;
+  `export_store.list_archive_keys` lists the archive prefix.
+  `delete_archive` keeps its boolean result.
+
 ## [0.9.5] — 2026-12-02
 
 Contract artifacts regenerated under stapel-core 0.100.0; floor raised.
