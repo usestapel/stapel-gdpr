@@ -248,9 +248,9 @@ def archive_key(correlation_id: str, request_id) -> str:
 #: What :func:`archive_key` produces, plus the ``_<suffix>`` a store's
 #: ``get_available_name`` may append on a name collision.
 _ARCHIVE_KEY_RE = re.compile(
-    rf"^{ARCHIVE_PREFIX}/"
+    rf"{ARCHIVE_PREFIX}/"
     r"([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/"
-    r"export_([0-9]+)(?:_[A-Za-z0-9]+)?\.zip$"
+    r"export_(0|[1-9][0-9]*)(?:_[A-Za-z0-9]+)?\.zip"
 )
 
 
@@ -260,7 +260,8 @@ def parse_archive_key(key: str) -> Optional[tuple[str, int]]:
     None for anything :func:`archive_key` could not have produced — the
     reconciliation never touches such a key.
     """
-    match = _ARCHIVE_KEY_RE.match(key or "")
+    # fullmatch, not match + "$": "$" also matches before a trailing newline.
+    match = _ARCHIVE_KEY_RE.fullmatch(key or "")
     if match is None:
         return None
     return match.group(1), int(match.group(2))

@@ -90,6 +90,45 @@ def _expired_row(user, archive_path, **extra):
     )
 
 
+def _assembling_archive(user):
+    """A request mid-assembly whose ZIP is already in the store."""
+    cid = str(uuid.uuid4())
+    req = DataExportRequest.objects.create(
+        user_id=user.pk,
+        correlation_id=cid,
+        status=DataExportRequest.STATUS_ASSEMBLING,
+        deadline=timezone.now(),
+    )
+    return req, _store_archive(cid, req.pk)
+
+
+def _reconcile_with_commit_between_reads(monkeypatch, mutate):
+    """Run reconciliation with *mutate* committed right after its first
+    request query that follows the store listing."""
+    from django.db import connection
+
+    state = {"armed": False}
+    real_list = export_store.list_archive_keys
+
+    def list_then_arm():
+        keys = real_list()
+        state["armed"] = True
+        return keys
+
+    def hook(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if state["armed"] and sql.lstrip().upper().startswith("SELECT") \
+                and "gdpr_dataexportrequest" in sql:
+            state["armed"] = False
+            mutate()
+        return result
+
+    monkeypatch.setattr(export_store, "list_archive_keys", list_then_arm)
+    with connection.execute_wrapper(hook):
+        reconcile_export_store()
+    return state
+
+
 def _make_due(req):
     DataExportRequest.objects.filter(pk=req.pk).update(
         cleanup_next_attempt_at=timezone.now() - timedelta(seconds=1),
@@ -170,6 +209,35 @@ class TestFailedDeleteIsRetried:
     def test_backoff_grows_and_is_capped(self):
         assert _cleanup_backoff(2) == 2 * _cleanup_backoff(1)
         assert _cleanup_backoff(100) == CLEANUP_BACKOFF_CAP
+
+
+_CID = "12345678-1234-4123-8123-123456789abc"
+
+
+@pytest.mark.parametrize("key, parsed", [
+    (f"exports/{_CID}/export_1.zip", (_CID, 1)),
+    (f"exports/{_CID}/export_12.zip", (_CID, 12)),
+    (f"exports/{_CID}/export_0.zip", (_CID, 0)),
+    (f"exports/{_CID}/export_1_aB3xY9z.zip", (_CID, 1)),
+    (export_store.archive_key(_CID, 42), (_CID, 42)),
+])
+def test_archive_keys_parse(key, parsed):
+    assert export_store.parse_archive_key(key) == parsed
+
+
+@pytest.mark.parametrize("key", [
+    f"exports/{_CID}/export_1.zip\n",
+    f"exports/{_CID}/export_01.zip",
+    f"exports/{_CID}/export_1_.zip",
+    f"exports/{_CID.upper()}/export_1.zip",
+    f"/abs/exports/{_CID}/export_1.zip",
+    f"exports/{_CID}/export_1.zip.bak",
+    f"exports/{_CID}/export_.zip",
+    "",
+    None,
+])
+def test_non_archive_keys_do_not_parse(key):
+    assert export_store.parse_archive_key(key) is None
 
 
 @pytest.mark.django_db
@@ -286,42 +354,37 @@ class TestReconciliation:
     ):
         """The worker saves the ZIP first and commits READY + key later. That
         commit lands right after reconciliation's first request query."""
-        from django.db import connection
+        req, key = _assembling_archive(user)
 
-        cid = str(uuid.uuid4())
-        req = DataExportRequest.objects.create(
-            user_id=user.pk,
-            correlation_id=cid,
-            status=DataExportRequest.STATUS_ASSEMBLING,
-            deadline=timezone.now(),
+        state = _reconcile_with_commit_between_reads(
+            monkeypatch,
+            lambda: DataExportRequest.objects.filter(pk=req.pk).update(
+                status=DataExportRequest.STATUS_READY, archive_path=key,
+            ),
         )
-        key = _store_archive(cid, req.pk)
-
-        state = {"armed": False}
-        real_list = export_store.list_archive_keys
-
-        def list_then_arm():
-            keys = real_list()
-            state["armed"] = True
-            return keys
-
-        def commit_ready_after_first_select(execute, sql, params, many, context):
-            result = execute(sql, params, many, context)
-            if state["armed"] and sql.lstrip().upper().startswith("SELECT") \
-                    and "gdpr_dataexportrequest" in sql:
-                state["armed"] = False
-                DataExportRequest.objects.filter(pk=req.pk).update(
-                    status=DataExportRequest.STATUS_READY, archive_path=key,
-                )
-            return result
-
-        monkeypatch.setattr(export_store, "list_archive_keys", list_then_arm)
-        with connection.execute_wrapper(commit_ready_after_first_select):
-            reconcile_export_store()
 
         assert state["armed"] is False  # the interleaving really happened
         req.refresh_from_db()
         assert req.status == DataExportRequest.STATUS_READY
+        assert export_store.export_storage().exists(key)
+
+    def test_ready_then_downloading_between_the_reads_keeps_the_archive(
+        self, user, flaky_store, monkeypatch,
+    ):
+        """Between the reads READY commits and a download starts (consumed,
+        key still set while the view spools). The request is retired by the
+        second read, so only reading the retired set first is safe."""
+        req, key = _assembling_archive(user)
+
+        state = _reconcile_with_commit_between_reads(
+            monkeypatch,
+            lambda: DataExportRequest.objects.filter(pk=req.pk).update(
+                status=DataExportRequest.STATUS_READY, archive_path=key,
+                download_consumed_at=timezone.now(),
+            ),
+        )
+
+        assert state["armed"] is False
         assert export_store.export_storage().exists(key)
 
     def test_foreign_and_malformed_keys_survive(self, user, flaky_store):
