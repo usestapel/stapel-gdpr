@@ -439,7 +439,8 @@ A closure deactivates and erases the user row of the project it runs in. When
 the issuer (the service that signs users in) is another project, this remains
 there:
 
-- the user row, with its e-mail, phone and name, still active;
+- the user row, with its e-mail, phone, name and password hash, still active,
+  so the person can still sign in there;
 - its sessions, until the erasure request reaches the issuer, unless
   `SESSION_REVOKER` is set or something consumes `user.sessions_revoked`.
 

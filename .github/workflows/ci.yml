@@ -244,3 +244,27 @@ jobs:
           "
       - name: Import smoke (installed package, from a clean dir)
         run: cd "$RUNNER_TEMP" && python -c "import stapel_gdpr; print('release-track import OK')"
+
+  core-floor:
+    # The declared stapel-core floor, read from pyproject.toml: the other jobs
+    # only ever install the newest core. The committed contract is emitted
+    # under the CURRENT core, so the tests that compare against it
+    # (contract_drift) do not run here; everything else must hold on the floor.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install with stapel-core at the declared floor
+        # One resolution for the package and the test dependencies, so that a
+        # later install cannot move stapel-core off the floor.
+        run: |
+          floor=$(python -c "import re,tomllib; d=tomllib.load(open('pyproject.toml','rb')); dep=next(x for x in d['project']['dependencies'] if x.startswith('stapel-core')); print(re.search(r'>=([\d.]+)', dep).group(1))")
+          echo "stapel-core floor: $floor"
+          pip install -e ".[all]" "stapel-core==$floor" pytest pytest-django stapel-translate celery "stapel-tools>=0.84.0,<1"
+          pip freeze | grep -i stapel
+          FLOOR="$floor" python -c "import os, importlib.metadata as m; assert m.version('stapel-core') == os.environ['FLOOR'], m.version('stapel-core')"
+      - name: Tests at the floor (contract drift excluded)
+        run: pytest tests/ -m "not contract_drift" -v

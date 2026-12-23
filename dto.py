@@ -86,7 +86,7 @@ class ErasureStatusDTO:
         subject_key: The host's id for that subject. Example: 9f1c2d3e
         workspace_id: Workspace the subject belongs to, null when not partitioned. Example: ws-42
         state: One of queued, erasing, deleted, timeout. Example: erasing
-        outcome: What the report may say — pending, complete, or incomplete. Never complete while an owner is unanswered or completeness was waived. Example: incomplete
+        outcome: What the report may say — pending, complete, or incomplete. Never complete while an owner is unanswered or completeness was waived; incomplete also when an account closure completed while the issuer was not confirmed. Example: incomplete
         origin: Why this erasure exists. Example: user
         requested_at: ISO datetime the erasure was opened. Example: 2026-08-24T09:00:00Z
         due_at: ISO datetime our own purge SLA expires. Example: 2026-09-23T09:00:00Z

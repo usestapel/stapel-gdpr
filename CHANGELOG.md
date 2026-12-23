@@ -57,8 +57,10 @@ rollout. A rolling deploy with processing on is **not** safe for this release.
    of this release, and run `migrate`. Upgrade the gdpr consumers first. A
    rolling deploy is fine here.
    Run `manage.py check` on the new image **before** that: `gdpr.E021` stops
-   `check` and `migrate` where stapel-auth is not in this project and nothing
-   shows that the project is its own issuer. An own issuer sets
+   `check` and `migrate`, and every other `manage.py` command, bus consumers
+   included (web servers and celery workers are not stopped by it), where
+   stapel-auth is not in this project and nothing shows that the project is its
+   own issuer. An own issuer sets
    `SESSION_REVOKER`; a split deployment reads "Known limits" and decides about
    `ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE`.
    `gdpr.W017` is expected; `gdpr.E019` means that the value was not understood
@@ -142,18 +144,20 @@ rollout. A rolling deploy with processing on is **not** safe for this release.
 #### Rolling back
 
 **Rolling this release back is not safe without a `LegalHold` on every closure
-you want to keep**: 0.9.6 ignores the stuck mark and erases reopened and
-cancelled accounts. Place the holds, switch processing off and stop the workers
-before the first 0.9.6 process starts; the two releases must not erase at the
-same time in this direction either.
+you want to keep**: 0.9.6 ignores the stuck mark; its worker resumes reopened
+accounts in `grace`, and a cancelled closure left in `deleting` is reached there
+by `gdpr_redrive_timeouts` or a direct call. Place the holds, switch
+processing off and stop the workers before the first 0.9.6 process starts; the
+two releases must not erase at the same time in this direction either.
 
 #### Known limits
 
 - **stapel-gdpr in another project than the issuer.** A closure deactivates and
   erases the user row of the project it runs in. When that is not the issuer's,
-  the following remains at the issuer: the user row with its e-mail, phone and
-  name, still active; and, until the erasure request reaches it, its sessions,
-  unless `SESSION_REVOKER` is set or something consumes `user.sessions_revoked`.
+  the following remains at the issuer: the user row with its e-mail, phone,
+  name and password hash, still active, so the person can still sign in there;
+  and, until the erasure request reaches it, its sessions, unless
+  `SESSION_REVOKER` is set or something consumes `user.sessions_revoked`.
   stapel-auth as a remote owner answers the erasure request by deleting its own
   records (sessions, devices, passkeys, linked accounts, audit log) and sends a
   receipt; it does not erase the user row. The closure can therefore reach
