@@ -58,6 +58,14 @@ Configure in Django settings::
         # Spaced 15 min doubling to 24 h: ten failures take about 3.5 days.
         # Counted separately for the local work and for the remote receipts.
         "ERASURE_MAX_ATTEMPTS": 10,
+        # Unfinished erasures one worker run takes, oldest first; 0 = no
+        # limit. Closures whose grace just ended are not counted.
+        "ERASURE_RETRY_BATCH": 100,
+        # The stop switch. False: no account erasure is started, retried or
+        # certified by this process, and no silent owner is asked again.
+        # Receipts are still stored, closures can still be opened and
+        # cancelled. For a rollout or an incident; gdpr.W017 while off.
+        "ERASURE_PROCESSING_ENABLED": True,
         # How long an owner may stay silent after `probe_data_owners` before
         # gdpr.W006 reports it at boot. Silence is a finding, not a log line:
         # an owner that never answers is an owner whose erasures will time
@@ -177,6 +185,8 @@ gdpr_settings = AppSettings(
         "ERASURE_SLA_DAYS": 30,
         "OWNER_TIMEOUT_HOURS": 24,
         "ERASURE_MAX_ATTEMPTS": 10,
+        "ERASURE_RETRY_BATCH": 100,
+        "ERASURE_PROCESSING_ENABLED": True,
         "OWNER_ALIVE_MAX_AGE_HOURS": 48,
         "ERASURE_AUTHORIZER": "",
         "SUBPROCESSORS": [],

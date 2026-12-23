@@ -5,10 +5,13 @@ SQLite has no row locks and one writer, so it cannot show either race.
 import os
 import threading
 import time
+from datetime import timedelta
 
 import pytest
 from django.db import connection, connections
+from django.utils import timezone
 
+from stapel_gdpr import lifecycle
 from stapel_gdpr.models import AccountClosureRequest, ErasureRequest
 from stapel_gdpr.orchestrator import gdpr_orchestrator
 from stapel_gdpr.tasks import process_expired_grace_periods
@@ -115,19 +118,79 @@ def test_the_last_two_receipts_arriving_together_finalize(settings, monkeypatch)
     assert erasure.state == ErasureRequest.STATE_DELETED
 
 
-def test_cancel_and_worker_cannot_both_win(user, slow):
+def test_a_worker_waits_for_an_open_cancellation_and_loses(user, providers, monkeypatch):  # noqa: F811
+    """The cancellation holds the row; the worker has already read it as due."""
     closure = _due_closure(user)
+    locked, claiming = threading.Event(), threading.Event()
+    set_active, claim = lifecycle.set_active, gdpr_orchestrator._claim_closure
 
-    def cancel():
-        try:
-            gdpr_orchestrator.cancel_closure(user.pk)
-        except ValueError:
-            pass
+    def slow_set_active(*args, **kwargs):  # inside the cancelling transaction
+        locked.set()
+        assert claiming.wait(timeout=20)
+        time.sleep(0.5)  # the worker's UPDATE is blocked on the row by now
+        return set_active(*args, **kwargs)
 
-    _run_together(cancel, process_expired_grace_periods)
+    def claim_while_locked(*args):
+        claiming.set()
+        return claim(*args)
+
+    monkeypatch.setattr(lifecycle, "set_active", slow_set_active)
+    monkeypatch.setattr(gdpr_orchestrator, "_claim_closure", claim_while_locked)
+
+    def work():
+        assert locked.wait(timeout=20)
+        process_expired_grace_periods()
+
+    _run_together(lambda: gdpr_orchestrator.cancel_closure(user.pk), work)
     closure.refresh_from_db()
-    erased = slow[0].deleted == 1
-    assert closure.status == (
-        AccountClosureRequest.STATUS_DELETED if erased
-        else AccountClosureRequest.STATUS_CANCELLED
+    assert closure.status == AccountClosureRequest.STATUS_CANCELLED
+    assert [p.anonymized for p in providers] == [0, 0]
+    assert not ErasureRequest.objects.exists()
+
+
+def test_a_run_whose_claim_expired_is_overtaken(user, providers):  # noqa: F811
+    """A is inside a provider on its own connection while B takes over."""
+    steady, flaky = providers
+    closure = _due_closure(user)
+    original = steady.delete
+    a_inside, b_done = threading.Event(), threading.Event()
+
+    def delete(user_id):
+        if not a_inside.is_set():
+            a_inside.set()
+            assert b_done.wait(timeout=20)
+        original(user_id)
+
+    steady.delete = delete
+
+    def b():
+        try:
+            assert a_inside.wait(timeout=20)
+            AccountClosureRequest.objects.filter(pk=closure.pk).update(
+                erasure_next_attempt_at=timezone.now() - timedelta(seconds=1),
+            )
+            process_expired_grace_periods()
+        finally:
+            b_done.set()
+
+    _run_together(process_expired_grace_periods, b)
+    closure.refresh_from_db()
+    assert closure.status == AccountClosureRequest.STATUS_DELETED
+    assert (steady.deleted, flaky.deleted) == (2, 1)
+    assert ErasureRequest.objects.filter(closure=closure).count() == 1
+    assert _events(user, "user.deleted") == 1
+
+
+def test_two_workers_mark_a_closure_stuck_once(settings, user, providers):  # noqa: F811
+    from tests.test_erasure_stuck_signal import STUCK
+
+    STUCK.clear()
+    closure = _due_closure(user)
+    AccountClosureRequest.objects.filter(pk=closure.pk).update(
+        status=AccountClosureRequest.STATUS_DELETING, erasure_attempts=10,
+        erasure_last_error="flaky:RuntimeError", erasure_next_attempt_at=timezone.now(),
     )
+    _run_together(process_expired_grace_periods, process_expired_grace_periods)
+    closure.refresh_from_db()
+    assert closure.is_erasure_stuck
+    assert len(STUCK) == 1

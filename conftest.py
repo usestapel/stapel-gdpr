@@ -20,6 +20,7 @@ def pytest_configure(config):
                 # (generate_error_keys, used by the docs/errors.json drift gate).
                 "stapel_core.django.apps.CommonDjangoConfig",
                 "stapel_core.django.users",
+                "stapel_core.django.outbox",  # tests/test_erasure_outbox.py
                 "rest_framework",
                 "stapel_gdpr",
             ],
@@ -59,6 +60,7 @@ def pytest_configure(config):
                 "contenttypes": None,
                 "auth": None,
                 "users": None,
+                "stapel_outbox": None,
                 "gdpr": None,
             },
             # A harness that writes its own settings must still carry core's
@@ -90,7 +92,30 @@ def pytest_configure(config):
     celery_app.set_default()
 
 
+import os  # noqa: E402
+
 import pytest  # noqa: E402
+
+#: The skip reason of every PostgreSQL-only test, as in stapel-core's suite.
+POSTGRES_ONLY_REASON = "needs a real PostgreSQL"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """With STAPEL_TEST_DATABASE_URL set, a PostgreSQL-only test that skips
+    is a failure: the PostgreSQL job cannot go green by not running them."""
+    outcome = yield
+    report = outcome.get_result()
+    if not report.skipped or not os.environ.get("STAPEL_TEST_DATABASE_URL"):
+        return
+    longrepr = report.longrepr
+    reason = longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else str(longrepr)
+    if POSTGRES_ONLY_REASON in str(reason):
+        report.outcome = "failed"
+        report.longrepr = (
+            "a PostgreSQL-only test was skipped although STAPEL_TEST_DATABASE_URL "
+            f"is set: {reason}"
+        )
 
 
 @pytest.fixture

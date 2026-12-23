@@ -3,8 +3,8 @@
 Purely additive (expand-only): five columns, no backfill. The NOT NULL ones
 carry a database default, so a pod on the previous release that inserts a
 row without them still succeeds. Rows already in ``deleting`` get zero
-attempts and no next-attempt time, which is what "due now" looks like: the
-worker picks them up on its first run after the upgrade.
+attempts and no next-attempt time. The worker reads that as due once their
+erasure request is an hour old: until then 0.9.6 may still be running it.
 """
 
 from django.db import migrations, models

@@ -116,6 +116,7 @@ def handle_section_erased(event):
         owner,
         receipt_id=str(event.payload.get("receipt_id") or ""),
         counts=event.payload.get("counts") or {},
+        over_comm=True,
     )
 
 

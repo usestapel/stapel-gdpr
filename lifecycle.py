@@ -77,6 +77,7 @@ __all__ = [
     "access_state",
     "erase_identity",
     "is_access_denied",
+    "is_user_active",
     "revoke_sessions",
     "set_active",
 ]
@@ -107,6 +108,17 @@ def set_active(user_id, active: bool, *, reason: str | None = None) -> bool:
         if hasattr(user, "_stapel_auth_deactivation_reason"):
             delattr(user, "_stapel_auth_deactivation_reason")
     return True
+
+
+def is_user_active(user_id) -> bool:
+    """True when the account's own ``is_active`` flag is up.
+
+    A closure clears it and only a cancellation sets it again, so on a closure
+    that is being erased a set flag means somebody reopened the account. Logins
+    prove nothing here: a user in grace may log in to cancel. A deleted row is
+    not active.
+    """
+    return get_user_model().objects.filter(pk=user_id, is_active=True).exists()
 
 
 def _resolve_revoker():

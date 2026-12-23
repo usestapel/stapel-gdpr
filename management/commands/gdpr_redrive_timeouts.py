@@ -11,11 +11,15 @@ Idempotent: only requests still in TIMEOUT are touched, under a row lock, so
 a second run (or a concurrent one) finds nothing to do. ``--dry-run`` prints
 counts only and writes nothing; it counts with the same planner the apply
 path uses.
+
+An account erasure is left alone (``blocked``) when its user is active again or
+under a legal hold, when its closure was cancelled, or when a local owner has no receipt and the identity is
+already erased. Refused while ``ERASURE_PROCESSING_ENABLED`` is off.
 """
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from stapel_gdpr.models import ErasureRequest
-from stapel_gdpr.orchestrator import gdpr_orchestrator
+from stapel_gdpr.orchestrator import erasure_processing_enabled, gdpr_orchestrator
 
 
 class Command(BaseCommand):
@@ -53,6 +57,9 @@ class Command(BaseCommand):
         ids = list(qs.values_list("pk", flat=True))
 
         dry = options["dry_run"]
+        if not dry and not erasure_processing_enabled():
+            raise CommandError("nothing re-driven: erasure_disabled")
+        blocked = 0
         requests = parts = failed = undeclared = local = 0
         finalized = skipped = 0
         for pk in ids:
@@ -65,10 +72,13 @@ class Command(BaseCommand):
                 if plan is None:
                     skipped += 1
                     continue
-                if ErasureRequest.objects.filter(
+                if not plan.blocked and ErasureRequest.objects.filter(
                     pk=pk, state=ErasureRequest.STATE_DELETED,
                 ).exists():
                     finalized += 1
+            if plan.blocked:
+                blocked += 1
+                continue
             requests += 1
             parts += len(plan.unanswered)
             failed += len(plan.failed)
@@ -81,7 +91,8 @@ class Command(BaseCommand):
             f"unanswered parts reset: {parts}; "
             f"closures re-entering local erasure: {local}; "
             f"failed parts left as they are: {failed}; "
-            f"parts whose owner is no longer declared: {undeclared}"
+            f"parts whose owner is no longer declared: {undeclared}; "
+            f"blocked (see gdpr_stuck_erasures --pending): {blocked}"
         )
         if not dry:
             self.stdout.write(

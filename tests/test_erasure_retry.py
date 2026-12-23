@@ -8,6 +8,7 @@ from datetime import timedelta
 from io import StringIO
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.core.management import CommandError, call_command
 from django.utils import timezone
 
@@ -109,10 +110,10 @@ def _due_closure(user):
 
 def _run_worker(closure, *, backoff_over=True):
     """One worker run; by default as if the closure's next attempt were due."""
-    if backoff_over and hasattr(closure, "erasure_next_attempt_at"):
-        AccountClosureRequest.objects.filter(pk=closure.pk).update(
-            erasure_next_attempt_at=None,
-        )
+    if backoff_over:
+        AccountClosureRequest.objects.filter(
+            pk=closure.pk, status=DELETING, erasure_stuck_at=None,
+        ).update(erasure_next_attempt_at=timezone.now())
     process_expired_grace_periods()
     closure.refresh_from_db()
     return closure
@@ -354,6 +355,35 @@ class TestRemoteOwners:
         _run_worker(closure)
         assert closure.status == DELETED
 
+    def test_a_repeated_all_zero_receipt_does_not_replace_the_counts(self, settings, user):
+        """An owner asked twice erases twice and finds nothing the second time.
+
+        Same receipt id, zero counts: the first one is what was removed. It
+        must survive a redelivery and the re-ask of another silent owner.
+        """
+        settings.STAPEL_GDPR = gdpr_conf(
+            DATA_OWNERS=["remote", "silent"], DATA_OWNERS_VERSION="counts-1",
+        )
+        closure = _run_worker(_due_closure(user))
+
+        def receipt(owner, rows):
+            emit("gdpr.section.erased", {
+                "owner": owner, "correlation_id": closure.correlation_id,
+                "receipt_id": f"{owner}:r", "counts": {"rows": rows},
+            })
+
+        receipt("remote", 7)
+        receipt("remote", 0)
+        self._time_out(closure)
+        _run_worker(closure)
+        assert _events(user, "gdpr.erasure.requested") == 2
+        receipt("remote", 0)
+        receipt("silent", 1)
+        receipt("remote", 0)
+        closure.refresh_from_db()
+        assert closure.status == DELETED
+        assert closure.erasure.parts.get(owner="remote").counts == {"rows": 7}
+
     def test_an_owner_silent_to_the_cap_is_stuck_and_re_drivable(self, user):
         closure = _run_worker(_due_closure(user))
         for attempt in (1, 2):
@@ -389,20 +419,173 @@ class TestRemoteOwners:
         code, out = _command("--redrive", str(closure.pk))
         assert (code, "erased" in out) == (0, True)
 
-    def test_a_local_owner_registered_late_still_runs(self, settings, user):
-        settings.STAPEL_GDPR = gdpr_conf(
-            DATA_OWNERS=[{"name": "late", "kind": "local"}], DATA_OWNERS_VERSION="retry-3",
-        )
+
+class ByEmail(Provider):
+    """Finds its rows the way real providers do: by the user's e-mail."""
+
+    def __init__(self, section, store):
+        super().__init__(section)
+        self.store = store
+
+    def delete(self, user_id):
+        self.deleted += 1
+        self.store.pop(get_user_model().objects.get(pk=user_id).email, None)
+
+
+#: Not this module's name: core's provider bridge skips a provider whose app
+#: already has a hand-written subscriber, and this module is one.
+ByEmail.__module__ = "somelib.gdpr"
+
+LATE = {"name": "late", "kind": "local"}
+
+
+@pytest.mark.django_db
+class TestLocalOwnerWithoutProvider:
+    @pytest.fixture
+    def late(self, user):
+        provider = ByEmail("late", {user.email: "row"})
+        yield provider
+        if provider in gdpr_registry._providers:
+            gdpr_registry._providers.remove(provider)
+
+    def test_it_blocks_the_identity_erasure_until_registered(self, settings, user, late):
+        settings.STAPEL_GDPR = gdpr_conf(DATA_OWNERS=[LATE], DATA_OWNERS_VERSION="late-1")
         closure = _run_worker(_due_closure(user))
-        assert closure.status == DELETING
-        late = Provider("late")
+        assert (closure.status, closure.erasure_attempts) == (DELETING, 1)
+        assert closure.erasure_last_error == "late:NotRegistered"
+        assert closure.identity_erased_at is None
+        assert not closure.local_erasure_done
+        assert _events(user, "user.deleted") == 0
+
         gdpr_registry.register(late)
-        try:
-            _run_worker(closure)
-        finally:
-            gdpr_registry._providers.remove(late)
-        assert late.deleted == 1
+        _run_worker(closure)
         assert closure.status == DELETED
+        assert late.store == {}
+
+    def test_it_counts_towards_the_cap(self, settings, user):
+        settings.STAPEL_GDPR = gdpr_conf(
+            DATA_OWNERS=[LATE], DATA_OWNERS_VERSION="late-1", ERASURE_MAX_ATTEMPTS=2,
+        )
+        email = user.email
+        closure = _due_closure(user)
+        for _ in range(2):
+            _run_worker(closure)
+        assert closure.is_erasure_stuck
+        user.refresh_from_db()
+        assert user.email == email
+
+    @pytest.fixture
+    def erased_before(self, settings, user):
+        """Identity erased, one remote owner silent, `late` not known yet."""
+        settings.STAPEL_GDPR = gdpr_conf(DATA_OWNERS=["remote"], DATA_OWNERS_VERSION="late-2")
+        closure = _run_worker(_due_closure(user))
+        assert closure.identity_erased_at is not None
+        settings.STAPEL_GDPR = gdpr_conf(
+            DATA_OWNERS=["remote", LATE], DATA_OWNERS_VERSION="late-3",
+        )
+        return closure
+
+    @pytest.mark.parametrize("had_a_part", [True, False])
+    def test_registered_after_the_identity_was_erased_it_is_never_run(
+        self, user, late, erased_before, had_a_part,
+    ):
+        closure = erased_before
+        if had_a_part:  # 0.9.6 erased the identity over an unregistered owner
+            ErasurePart.objects.create(request=closure.erasure, owner="late", kind="local")
+        gdpr_registry.register(late)
+        asked = _events(user, "gdpr.erasure.requested")
+        _run_worker(closure)
+
+        assert closure.is_erasure_stuck
+        assert closure.erasure_last_error == "late:RegisteredAfterIdentityErased"
+        assert (late.deleted, list(late.store.values())) == (0, ["row"])
+        assert _events(user, "gdpr.erasure.requested") == asked
+
+        # The other owner's receipt does not certify it, nor does a re-drive.
+        gdpr_orchestrator.mark_section_erased(closure.correlation_id, "remote", "r")
+        assert _command("--redrive", str(closure.pk))[0] == 3
+        closure.refresh_from_db()
+        assert closure.is_erasure_stuck
+        assert late.deleted == 0
+
+        # The way out: erase that owner's rows by hand, then record it.
+        gdpr_orchestrator.mark_section_erased(closure.correlation_id, "late", "manual:1")
+        closure.refresh_from_db()
+        assert closure.status == DELETED
+
+    def test_a_receipt_before_the_next_run_does_not_certify_it(self, late, erased_before):
+        gdpr_registry.register(late)
+        gdpr_orchestrator.mark_section_erased(erased_before.correlation_id, "remote", "r")
+        erased_before.refresh_from_db()
+        assert erased_before.status == DELETING
+        assert erased_before.unreceipted_owners == ["late"]
+
+    def test_the_timeout_re_drive_does_not_reach_it_through_the_bridge(
+        self, user, late, erased_before,
+    ):
+        erasure = erased_before.erasure
+        erasure.parts.update(state=ErasurePart.STATE_TIMEOUT)
+        ErasureRequest.objects.update(state=ErasureRequest.STATE_TIMEOUT)
+        gdpr_registry.register(late)
+        asked = _events(user, "gdpr.erasure.requested")
+        out = StringIO()
+        call_command("gdpr_redrive_timeouts", stdout=out)
+        assert "blocked (see gdpr_stuck_erasures --pending): 1" in out.getvalue()
+        assert _events(user, "gdpr.erasure.requested") == asked
+        erased_before.refresh_from_db()
+        assert erased_before.is_erasure_stuck
+
+    def test_a_redelivered_request_yields_no_receipt(self, user, late, erased_before):
+        """Core's bridge does run the provider then; its answer is refused."""
+        gdpr_registry.register(late)
+        erasure = erased_before.erasure
+        ErasurePart.objects.create(request=erasure, owner="late", kind="local")
+        emit("gdpr.erasure.requested", {
+            "request_id": erasure.pk, "correlation_id": erasure.correlation_id,
+            "subject_type": "account", "subject_key": str(user.pk),
+        })
+        assert late.deleted == 1
+        assert list(late.store.values()) == ["row"]
+        assert erasure.parts.get(owner="late").state == ErasurePart.STATE_PENDING
+
+
+@pytest.mark.django_db
+class TestUserDeletedOnce:
+    @pytest.fixture(autouse=True)
+    def _owners(self, settings, providers):
+        settings.STAPEL_GDPR = gdpr_conf(
+            DATA_OWNERS=["steady", "flaky", "remote"], DATA_OWNERS_VERSION="once-1",
+        )
+        self.flaky = providers[1]
+
+    def _time_out(self, closure):
+        ErasurePart.objects.filter(request__closure=closure).exclude(
+            state=ErasurePart.STATE_DONE,
+        ).update(deadline=timezone.now() - timedelta(minutes=1))
+        sweep_deletion_deadlines()
+
+    def test_re_ask_cycles(self, user):
+        closure = _run_worker(_due_closure(user))
+        for _ in range(3):
+            self._time_out(closure)
+            _run_worker(closure)
+        self._time_out(closure)
+        call_command("gdpr_redrive_timeouts", stdout=StringIO())
+        assert _events(user, "gdpr.erasure.requested") == 5
+        assert _events(user, "user.deleted") == 1
+
+    def test_local_work_completing_while_the_request_is_timed_out(self, user):
+        self.flaky.failures = 1
+        closure = _run_worker(_due_closure(user))
+        self._time_out(closure)
+        assert closure.erasure.state == ErasureRequest.STATE_TIMEOUT
+        assert _events(user, "user.deleted") == 0
+
+        _run_worker(closure)
+        assert closure.local_erasure_done
+        assert closure.erasure.state == ErasureRequest.STATE_ERASING
+        assert _events(user, "gdpr.erasure.requested") == 2
+        assert _events(user, "user.deleted") == 1
 
 
 @pytest.mark.django_db
@@ -459,6 +642,67 @@ class TestSingleRun:
         assert closure.status == DELETING
         assert closure.erasure_claim == "other"
 
+    @pytest.mark.parametrize("a_fails", [False, True])
+    def test_a_run_overtaken_after_its_claim_expired(self, user, providers, a_fails):
+        """A is still inside a provider when its claim runs out; B finishes."""
+        steady, flaky = providers
+        closure = _due_closure(user)
+        original = steady.delete
+
+        def delete(user_id):
+            steady.delete = original
+            AccountClosureRequest.objects.filter(pk=closure.pk).update(
+                erasure_next_attempt_at=timezone.now() - timedelta(seconds=1),
+            )
+            process_expired_grace_periods()  # B
+            assert AccountClosureRequest.objects.get(pk=closure.pk).status == DELETED
+            if a_fails:
+                raise RuntimeError("late failure of the overtaken run")
+            original(user_id)
+
+        steady.delete = delete
+        _run_worker(closure)
+        assert closure.status == DELETED
+        assert (closure.erasure_last_error, closure.erasure_stuck_at) == ("", None)
+        assert flaky.deleted == 1
+        assert ErasureRequest.objects.filter(closure=closure).count() == 1
+        assert _events(user, "user.deleted") == 1
+
+    def test_a_cancellation_after_the_claim_is_refused(self, user, providers):
+        steady, flaky = providers
+        closure = _due_closure(user)
+        original = steady.delete
+
+        def delete(user_id):
+            with pytest.raises(ValueError, match="no_active_closure"):
+                gdpr_orchestrator.cancel_closure(user.pk)
+            original(user_id)
+
+        steady.delete = delete
+        _run_worker(closure)
+        assert closure.status == DELETED
+        user.refresh_from_db()
+        assert user.is_active is False
+
+    def test_a_cancellation_before_the_claim_wins(self, user, providers, monkeypatch):
+        """The worker has read the row; its conditional UPDATE matches nothing."""
+        closure = _due_closure(user)
+        claim, results = gdpr_orchestrator._claim_closure, []
+
+        def cancelled_first(row, registry):
+            gdpr_orchestrator.cancel_closure(user.pk)
+            results.append(claim(row, registry))
+            return results[-1]
+
+        monkeypatch.setattr(gdpr_orchestrator, "_claim_closure", cancelled_first)
+        _run_worker(closure)
+        assert results == [None]
+        assert closure.status == AccountClosureRequest.STATUS_CANCELLED
+        assert [p.anonymized for p in providers] == [0, 0]
+        assert not ErasureRequest.objects.exists()
+        user.refresh_from_db()
+        assert user.is_active and not user.email.endswith("@deleted.invalid")
+
 
 @pytest.mark.django_db
 class TestCommand:
@@ -492,11 +736,23 @@ class TestCommand:
         closure = _due_closure(user)
         with pytest.raises(CommandError, match="not_deleting"):
             _command("--redrive", str(closure.pk))
+        gdpr_orchestrator.cancel_closure(user.pk)
+        with pytest.raises(CommandError, match="not_deleting"):
+            _command("--redrive", str(closure.pk))
+
+        closure = _due_closure(user)
         providers[1].failures = 1
         _run_worker(closure)
         LegalHold.objects.create(user_id=user.pk, reason="litigation")
         with pytest.raises(CommandError, match="legal_hold"):
             _command("--redrive", str(closure.pk))
+
+    def test_an_erased_closure_is_not_re_driven(self, user, providers):
+        closure = _run_worker(_due_closure(user))
+        assert closure.status == DELETED
+        with pytest.raises(CommandError, match="not_deleting"):
+            _command("--redrive", str(closure.pk))
+        assert [p.deleted for p in providers] == [1, 1]
 
 
 @pytest.mark.django_db(transaction=True)

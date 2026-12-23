@@ -3,25 +3,37 @@
     python manage.py gdpr_stuck_erasures                 # stuck only
     python manage.py gdpr_stuck_erasures --pending       # everything in `deleting`
     python manage.py gdpr_stuck_erasures --redrive 42    # by closure id
+    python manage.py gdpr_stuck_erasures --redrive 42 --erase-active-user
 
 A re-drive starts one attempt now with a fresh attempt budget; providers that
 already have a receipt are not run again. Rows are named by closure id only.
+
+``user=active`` marks a closure whose account was reactivated. The worker does
+not erase it: it becomes stuck. ``--redrive`` refuses it too, unless
+``--erase-active-user`` says that the account is to be erased anyway; it is
+then deactivated and its sessions are revoked first.
+
+While ``ERASURE_PROCESSING_ENABLED`` is off the listing says so and a re-drive
+is refused.
 
 Exit codes:
 
 * 0 — nothing is stuck; or the re-driven erasure completed or now waits for
   its remote owners' receipts;
-* 1 — the re-drive was refused: unknown closure, not being erased, under a
-  legal hold, or another run owns it (also any unexpected error);
+* 1 — the re-drive was refused: unknown closure, not being erased, processing
+  switched off, under a legal hold, its user is active, its sessions cannot be
+  revoked, or another run owns it (also any unexpected error);
 * 2 — bad command line;
 * 3 — stuck erasures exist; or the re-driven attempt failed again.
 """
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
+from stapel_gdpr.errors import SessionRevocationUnavailable
+from stapel_gdpr.lifecycle import is_user_active
 from stapel_gdpr.metrics import refresh_erasure_gauges
 from stapel_gdpr.models import AccountClosureRequest, ErasureRequest
-from stapel_gdpr.orchestrator import gdpr_orchestrator
+from stapel_gdpr.orchestrator import erasure_processing_enabled, gdpr_orchestrator
 
 EXIT_UNFINISHED = 3
 
@@ -43,17 +55,25 @@ class Command(BaseCommand):
             '--pending', action='store_true',
             help='Also list erasures still being retried or awaiting receipts.',
         )
+        parser.add_argument(
+            '--erase-active-user', action='store_true',
+            help='With --redrive: erase the account although it is active again.',
+        )
 
     def handle(self, *args, **options):
+        if options['erase_active_user'] and options['redrive'] is None:
+            raise CommandError('--erase-active-user needs --redrive', returncode=2)
         if options['redrive'] is not None:
-            self._redrive(options['redrive'])
+            self._redrive(options['redrive'], options['erase_active_user'])
         else:
             self._list(options['pending'])
 
-    def _redrive(self, closure_id):
+    def _redrive(self, closure_id, erase_active_user):
         try:
-            closure = gdpr_orchestrator.redrive_closure(closure_id)
-        except ValueError as e:
+            closure = gdpr_orchestrator.redrive_closure(
+                closure_id, erase_active_user=erase_active_user,
+            )
+        except (ValueError, SessionRevocationUnavailable) as e:
             raise CommandError(f'closure {closure_id} not re-driven: {e}')
         refresh_erasure_gauges()
         if closure.status == AccountClosureRequest.STATUS_DELETED:
@@ -74,6 +94,8 @@ class Command(BaseCommand):
         )
 
     def _list(self, include_pending):
+        if not erasure_processing_enabled():
+            self.stdout.write('erasure processing: disabled')
         rows = AccountClosureRequest.objects.filter(
             status=AccountClosureRequest.STATUS_DELETING,
         ).order_by('grace_ends_at', 'pk')
@@ -96,4 +118,5 @@ class Command(BaseCommand):
             f'last_error={closure.erasure_last_error or "-"} '
             f'days_since_grace={overdue} '
             f'next_attempt={next_at.isoformat() if next_at else "-"}'
+            f'{" user=active" if is_user_active(closure.user_id) else ""}'
         )

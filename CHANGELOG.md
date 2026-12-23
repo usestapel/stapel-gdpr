@@ -2,51 +2,161 @@
 
 ## [Unreleased]
 
-Patch-level. One additive, reversible migration (`0008_closure_erasure_retry`:
-five columns on `AccountClosureRequest`, no backfill; the NOT NULL ones carry
-a database default, so pods still on 0.9.6 keep inserting rows during a
-rolling deploy). No new schedule entry, no event or API change.
+minor: account erasures are retried until they complete or need an operator.
+**Read "Upgrade" before deploying: do not let 0.9.6 and this release erase at
+the same time, and expect the first run to resume every unfinished erasure.**
+One additive, reversible migration (`0008_closure_erasure_retry`: five columns
+on `AccountClosureRequest`, no backfill, database defaults on the NOT NULL
+ones). No new schedule entry.
+
+### Upgrade
+
+An erasure cannot be undone, and 0.9.6 processes do not know the claims this
+release relies on. Run together, an old worker can overwrite a closure the new
+one is erasing (every provider runs twice, `user.deleted` goes out twice), and
+an old web process can cancel a closure the new worker is erasing: the user
+gets the account back with part of the data gone. So nobody erases during the
+rollout. A rolling deploy with processing on is **not** safe for this release.
+
+1. **Stop erasures on 0.9.6.** Remove `gdpr-account-closure-worker`
+   (`stapel_gdpr.tasks.process_expired_grace_periods`) from the schedule, beat
+   or cron, and keep it removed until step 5: an old worker executes that task
+   whoever queued it, also when the new beat did. Do not run
+   `gdpr_redrive_timeouts` either. Then wait for a run in progress: `celery
+   inspect active`, `reserved` and `scheduled` no longer name the task on any
+   worker and the broker queue holds none; with cron, its process has exited.
+2. **Size what will be resumed** (read-only):
+
+   ```sql
+   -- every closure the first runs will resume
+   SELECT count(*) FROM gdpr_accountclosurerequest
+    WHERE status = 'deleting' AND grace_ends_at < now();
+   -- of those, closures whose silent owners will be asked again
+   SELECT count(DISTINCT c.id) FROM gdpr_accountclosurerequest c
+     JOIN gdpr_erasurerequest e ON e.closure_id = c.id
+    WHERE c.status = 'deleting' AND e.state = 'timeout';
+   ```
+
+   Each of the second group sends `gdpr.erasure.requested` again, under the
+   same correlation id, to every subscriber. `user.deleted` is not repeated.
+   One hourly run takes at most `ERASURE_RETRY_BATCH` (100) of these closures,
+   oldest first; closures whose grace period ended meanwhile come on top.
+3. **Deploy with `ERASURE_PROCESSING_ENABLED=false`** in every process of this
+   release, and run `migrate`. A rolling deploy is fine here. `gdpr.W017` is
+   expected. `migrate` may also print `gdpr.W018` (below). Then
+   `manage.py gdpr_stuck_erasures --pending` must print `erasure processing:
+   disabled` and lists every closure in `deleting`.
+   **Look for `user=active`**: accounts reopened by hand, by support for
+   example. They are not erased; they become stuck and wait for a decision. An
+   account that must not be erased and is *not* marked needs a `LegalHold` now;
+   the worker skips held accounts.
+4. **Confirm that no 0.9.6 process is left**: workers, beat, consumers, web,
+   and shells or cron jobs on the old image.
+5. **Enable**: remove `ERASURE_PROCESSING_ENABLED=false`, restart, put the
+   schedule entry back. Check that `gdpr_closure_erasure_processing_enabled` is
+   1. A closure that an old worker left unfinished less than an hour ago is
+   picked up once its request is an hour old.
+6. **Alert on stuck erasures.** Stuck is an unmet erasure obligation, not a
+   closed case: alert on `gdpr_closure_erasures{state="stuck"} > 0` and
+   subscribe to `gdpr.erasure.stuck`. For each one read `last_error`, fix the
+   cause and run `manage.py gdpr_stuck_erasures --redrive <closure id>`; exit
+   code 3 means it failed again. MODULE.md, "Stuck", covers the codes that need
+   more than that.
+7. **Adjust existing alerts.** `gdpr.erasure.timeout` can now fire once per
+   re-ask cycle: up to 11 times per closure at the defaults, 12 if its local
+   work also failed for longer than the owners' deadline, and again after a
+   re-drive. De-duplicate on `correlation_id`. The worker's failure lines name
+   the closure and the exception class; they no longer carry the user id or the
+   exception text.
+
+Going back to 0.9.6 is the same problem in reverse: switch processing off and
+stop the workers first.
+
+Known limit: a retry runs an owner again, and an owner that replaces the user
+id by a pseudonym in a uniquely constrained column fails on every retry if the
+account wrote new rows after the first attempt (`courses` certificates,
+`referrals`). Such a closure ends up stuck with that owner, or the event
+delivery that reached it, in `last_error`; remove the new rows and re-drive it.
+
+Time to the cap at the defaults: about 3.5 days for failing local work, about
+11.5 days for silent remote owners (`OWNER_TIMEOUT_HOURS` = 24), counted
+separately.
 
 ### Fixed — an account erasure that failed is retried until it completes
 
 - When an in-process provider, the primary-identity erasure or the delivery of
   `gdpr.erasure.requested` / `user.deleted` raised, the closure stayed in
   `deleting` and nothing ran it again: `process_expired_grace_periods` selected
-  `grace` rows only. It now also takes every `deleting` closure whose next
-  attempt is due.
-- **Closures already in `deleting` are picked up on the first run after the
-  upgrade.** That includes closures whose remote owners timed out: their
-  `gdpr.erasure.requested` goes out again under the same correlation id, as
-  `gdpr_redrive_timeouts` has always done.
+  `grace` rows only. It now also takes `deleting` closures whose next attempt
+  is due, including those whose remote owners timed out.
 - Attempts are persisted and bounded: 15 min doubling to 24 h, at most
-  `STAPEL_GDPR["ERASURE_MAX_ATTEMPTS"]` (new, default `10`), counted
-  separately for the local work and for silent remote owners. Waiting for a
-  receipt inside its deadline costs nothing. After the cap the closure is
-  marked stuck (`erasure_stuck_at`); its status stays `deleting`, so the
-  account remains closed and is never reported erased.
-- A retry does not run a provider that already has a local receipt, does not
-  erase the identity twice and does not repeat `user.deleted`. A provider
-  without a receipt is run again, `anonymize()` included.
-- One run per closure: runs claim it with a compare-and-set UPDATE, and a dead
-  run's claim expires after an hour. The final flip is taken under row locks,
-  the request and its closure in one transaction; two last receipts arriving
-  together can no longer both leave the request open. `cancel_closure` locks
-  the row it cancels, and `execute_deletion` no longer erases a closure
-  cancelled since it was read.
-- A local owner whose provider was registered only after the local work was
-  done is now run instead of timing out for good.
-- New command `gdpr_stuck_erasures [--pending | --redrive CLOSURE_ID]`. Exit
-  codes: 0 nothing stuck / re-drive accepted, 1 re-drive refused, 2 bad
-  command line, 3 stuck erasures exist / the re-drive failed again.
-  `gdpr_redrive_timeouts` also clears the stuck mark of what it re-drives.
-- New metrics, refreshed by every worker run: gauges
-  `gdpr_closure_erasures{state}` and
-  `gdpr_closure_erasure_oldest_age_seconds{state}` (`pending`, `stuck`),
-  counter `gdpr_closure_erasure_failures_total{provider}`. Alert on
-  `gdpr_closure_erasures{state="stuck"} > 0`.
-- Failed attempts are logged at ERROR with the closure id, the provider and
-  the exception class. The exception text and the user id are no longer in
-  these lines: a provider's error can quote the row it was erasing.
+  `ERASURE_MAX_ATTEMPTS`, counted separately for the local work and for silent
+  remote owners. Waiting for a receipt inside its deadline costs nothing. After
+  the cap the closure is stuck (`erasure_stuck_at`); its status stays
+  `deleting`, so the account remains closed and is never reported erased.
+- A retry does not run a provider that already has a local receipt and does not
+  erase the identity twice. A provider without a receipt is run again,
+  `anonymize()` included.
+- One run per closure: runs claim it with a conditional UPDATE, and a dead
+  run's claim expires after an hour. In-process providers run with no row
+  locked. Comm subscribers do not when there is no outbox: they run inside the
+  transaction that emits, which holds the request row and, for `user.deleted`,
+  the closure row. The identity erasure and its mark are one transaction.
+- The final flip is taken under row locks; two last receipts arriving together
+  can no longer both leave the request open. `cancel_closure` locks the row it
+  cancels, and `execute_deletion` no longer erases a closure cancelled since it
+  was read.
+
+### Fixed — an account could be reported erased while an owner kept its data
+
+- The identity was erased although a declared local owner had no registered
+  provider. Providers find their rows by the user's e-mail or phone, so one
+  registered later matched nothing and passed for done. An unregistered local
+  owner is now a failed attempt (`<owner>:NotRegistered`), and the identity is
+  erased only when every declared local owner has a receipt (except under
+  `ALLOW_ERASURE_WITHOUT_RECEIPTS`, which records `completeness_waived`).
+- Where the identity is already gone, such an owner is neither run nor asked,
+  and its `gdpr.section.erased` is refused. The closure becomes stuck with
+  `<owner>:RegisteredAfterIdentityErased`.
+- New check `gdpr.W018` (database): how many accounts were reported erased
+  without a receipt from a local owner that is registered now. A count per
+  owner; nothing is repaired.
+
+### Changed
+
+- `user.deleted` is emitted once per closure. Re-asking silent owners, by the
+  worker or by `gdpr_redrive_timeouts`, used to repeat it. An owner that
+  listens to `user.deleted` only is therefore no longer reached by a re-ask;
+  subscribe to `gdpr.erasure.requested`.
+- An account that is active again (`is_active`) while its closure is in
+  `deleting` is not erased automatically: stuck with `UserActiveDuringErasure`.
+- `gdpr_redrive_timeouts` skips such accounts, accounts under a legal hold,
+  cancelled closures and local owners that came too late, counts them as `blocked`, and clears the
+  stuck mark of what it does re-drive.
+- Three more log lines (account completed, no erased identity, re-registration
+  hashes not stored) no longer carry the user id or the exception text.
+
+### Added
+
+- `ERASURE_PROCESSING_ENABLED` (default `True`): the stop switch, for rollouts
+  and incidents. Off, no account erasure is started, retried or completed and
+  no silent owner is asked again; receipts are stored and count after enabling.
+  Shown by `gdpr.W017`, a gauge, `gdpr_stuck_erasures` and a log line. It does
+  not cover erasures opened directly through `request_erasure`.
+- `ERASURE_MAX_ATTEMPTS` (default `10`) and `ERASURE_RETRY_BATCH` (default
+  `100` unfinished erasures per run, `0` = no limit).
+- Action `gdpr.erasure.stuck` `{closure_id, correlation_id, attempts,
+  last_error, stuck_at}`, once per transition, without a user id; plus a report
+  through core's `ERROR_REPORTER` and an ERROR log line, which is what
+  stapel-alerts captures.
+- Command `gdpr_stuck_erasures [--pending | --redrive CLOSURE_ID
+  [--erase-active-user]]`. Exit codes: 0 nothing stuck / re-drive accepted, 1
+  re-drive refused, 2 bad command line, 3 stuck erasures exist / the re-drive
+  failed again.
+- Metrics, refreshed by every worker run: gauges `gdpr_closure_erasures{state}`
+  and `gdpr_closure_erasure_oldest_age_seconds{state}` (`pending`, `stuck`),
+  `gdpr_closure_erasure_processing_enabled`, counter
+  `gdpr_closure_erasure_failures_total{provider}`.
 
 ## [0.9.6] — 2026-12-09
 

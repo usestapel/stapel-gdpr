@@ -59,6 +59,11 @@ for that sentence to appear.
   dropped as unknown and the acknowledgement clock is missed. A fleet whose
   notifications run elsewhere cannot be asked from here; this check is
   silent there.
+* ``gdpr.W017`` — ``ERASURE_PROCESSING_ENABLED`` is off: no account is being
+  erased, and closures whose grace ended are waiting.
+* ``gdpr.W018`` — accounts were reported erased without a receipt from a local
+  owner that is registered now. It appeared after those erasures, so whatever
+  it holds about them was never erased. Database-backed, a count only.
 
 E009/E010/W011/W012 are the 2026-09-07 fleet incident, found only by an
 external audit: a host listing ``"profiles"``/``"cdn"`` (the app labels;
@@ -80,7 +85,7 @@ from .declarations import (
     installed_owner_declarations,
     nearest_declared_name,
 )
-from .owners import data_owner_report, subject_types
+from .owners import SUBJECT_ACCOUNT, data_owner_report, subject_types
 
 __all__ = [
     "check_data_owner_names",
@@ -88,6 +93,8 @@ __all__ = [
     "check_dsar_deadlines",
     "check_data_owner_liveness",
     "check_closure_guard_wired",
+    "check_erased_without_local_owner",
+    "check_erasure_processing_enabled",
     "check_export_storage",
     "check_requested_notification_types",
     "check_reregistration_hashes",
@@ -798,6 +805,65 @@ def check_requested_notification_types(app_configs=None, **kwargs):
     ]
 
 
+def check_erasure_processing_enabled(app_configs=None, **kwargs):
+    """``gdpr.W017`` — the stop switch is on. Never silent, whoever set it."""
+    if gdpr_settings.ERASURE_PROCESSING_ENABLED:
+        return []
+    return [
+        CheckWarning(
+            'STAPEL_GDPR["ERASURE_PROCESSING_ENABLED"] is off: no account '
+            "erasure is started, retried or completed.",
+            hint="Meant for a rollout or an incident. Turn it back on; the "
+                 "statutory clock of every waiting closure keeps running.",
+            id="gdpr.W017",
+        )
+    ]
+
+
+def check_erased_without_local_owner(app_configs=None, databases=None, **kwargs):
+    """``gdpr.W018`` — erased accounts a local owner was never asked about.
+
+    One COUNT per registered local owner. Django runs it only where database
+    checks are asked for (``migrate``, ``check --database``), like W006/W008.
+    """
+    from django.db.models import Exists, OuterRef
+
+    from .models import AccountClosureRequest, ErasurePart
+
+    def count(alias, owner):
+        receipt = ErasurePart.objects.using(alias).filter(
+            request__closure=OuterRef("pk"), owner=owner, state=ErasurePart.STATE_DONE,
+        )
+        return AccountClosureRequest.objects.using(alias).filter(
+            ~Exists(receipt), status=AccountClosureRequest.STATUS_DELETED,
+        ).count()
+
+    report = data_owner_report()
+    found = {}
+    for owner in report.owners_for(SUBJECT_ACCOUNT):
+        if owner.is_local and owner.name not in report.missing:
+            n = _db_query(databases, AccountClosureRequest,
+                          lambda alias, name=owner.name: count(alias, name))
+            if n:
+                found[owner.name] = n
+    if not found:
+        return []
+    return [
+        CheckWarning(
+            "Accounts were reported erased without a receipt from a local data "
+            "owner that is registered now: "
+            + ", ".join(f"{name}: {n}" for name, n in sorted(found.items())) + ".",
+            hint=(
+                "The owner was added after those erasures and may still hold "
+                "their data. Nothing repairs this automatically: its provider "
+                "cannot find rows by an e-mail that was erased. Review its "
+                "store by user id, then silence this id."
+            ),
+            id="gdpr.W018",
+        )
+    ]
+
+
 def register_checks() -> None:
     """Called from ``AppConfig.ready``; idempotent."""
     register(check_data_owner_registry, "gdpr")
@@ -805,6 +871,8 @@ def register_checks() -> None:
     register(check_export_storage, "gdpr")
     register(check_closure_guard_wired, "gdpr")
     register(check_requested_notification_types, "gdpr")
+    register(check_erasure_processing_enabled, "gdpr")
     register(check_reregistration_hashes, "gdpr", "database")
+    register(check_erased_without_local_owner, "gdpr", "database")
     register(check_data_owner_liveness, "gdpr", "database")
     register(check_dsar_deadlines, "gdpr", "database")

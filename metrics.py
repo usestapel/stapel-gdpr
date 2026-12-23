@@ -6,6 +6,8 @@
 ``gdpr_closure_erasure_oldest_age_seconds{state}``  gauge — how long ago the
     grace period of the oldest one ended.
 ``gdpr_closure_erasure_failures_total{provider}``   counter — failed attempts.
+``gdpr_closure_erasure_processing_enabled``         gauge — 0 while
+    ``ERASURE_PROCESSING_ENABLED`` is off.
 
 Recorded through ``stapel_core.observability.metrics``; both gauge states are
 always written, zero included, because an alert over a series that has never
@@ -19,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 ERASURES_METRIC = 'gdpr_closure_erasures'
 OLDEST_AGE_METRIC = 'gdpr_closure_erasure_oldest_age_seconds'
+ENABLED_METRIC = 'gdpr_closure_erasure_processing_enabled'
 FAILURES_METRIC = 'gdpr_closure_erasure_failures_total'
 
 STATE_PENDING = 'pending'
@@ -44,6 +47,13 @@ def refresh_erasure_gauges() -> None:
 
         from .models import AccountClosureRequest
 
+        from .orchestrator import erasure_processing_enabled
+
+        metrics.gauge(
+            ENABLED_METRIC, int(erasure_processing_enabled()),
+            description='1 while account erasures are processed, 0 while switched off',
+            multiprocess_mode='livemostrecent',
+        )
         now = timezone.now()
         unfinished = AccountClosureRequest.objects.filter(
             status=AccountClosureRequest.STATUS_DELETING,

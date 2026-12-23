@@ -112,7 +112,14 @@ jobs:
       - name: Erasure retry against PostgreSQL
         env:
           STAPEL_TEST_DATABASE_URL: postgres://postgres:stapel@127.0.0.1:5432/gdpr_test
-        run: python -m pytest tests/test_erasure_retry.py tests/test_erasure_retry_postgres.py -v
+        run: |
+          python -m pytest -v \
+            tests/test_erasure_retry.py \
+            tests/test_erasure_retry_postgres.py \
+            tests/test_erasure_outbox.py \
+            tests/test_erasure_rollout.py \
+            tests/test_erasure_stuck_signal.py \
+            tests/test_erasure_switch.py
 
   core-main:
     runs-on: ubuntu-latest
