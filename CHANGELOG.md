@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.0] — 2026-12-23
 
 minor: account erasures are retried until they complete or need an operator.
 **Read "Upgrade" before deploying: do not let 0.9.6 and this release erase at
