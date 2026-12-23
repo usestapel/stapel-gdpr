@@ -86,7 +86,9 @@ def test_two_workers_retry_a_failed_closure_once(user, slow):
     flaky.failures = 1
     closure = _due_closure(user)
     process_expired_grace_periods()
-    AccountClosureRequest.objects.filter(pk=closure.pk).update(erasure_next_attempt_at=None)
+    AccountClosureRequest.objects.filter(pk=closure.pk).update(
+        erasure_next_attempt_at=timezone.now(),
+    )
 
     _run_together(process_expired_grace_periods, process_expired_grace_periods)
 
