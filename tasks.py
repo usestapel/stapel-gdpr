@@ -365,25 +365,63 @@ def sweep_dsar_deadlines() -> int:
 def process_expired_grace_periods():
     """Execute deletion for accounts whose 30-day grace period has elapsed.
 
+    Also retries every erasure left unfinished (status DELETING) once its next
+    attempt is due, until it completes or ``ERASURE_MAX_ATTEMPTS`` marks it
+    stuck. Overlapping runs are safe: each closure is claimed atomically. One
+    run takes at most ``ERASURE_RETRY_BATCH`` unfinished erasures, oldest first.
+
+    Does nothing while ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is off.
+
     Users under an unreleased legal hold are skipped — their closure stays
     in GRACE until the hold is released (GDPR Art. 17(3)).
     """
+    from django.db.models import Q
+
+    from .conf import gdpr_settings
+    from .metrics import refresh_erasure_gauges
     from .models import AccountClosureRequest, LegalHold
-    from .orchestrator import gdpr_orchestrator
+    from .orchestrator import (
+        closure_processing_enabled,
+        gdpr_orchestrator,
+        log_processing_disabled,
+        maybe_running_in_previous_release,
+    )
+
+    if not closure_processing_enabled():
+        log_processing_disabled()
+        refresh_erasure_gauges()
+        return
 
     held_user_ids = LegalHold.objects.filter(
         released_at__isnull=True,
     ).values_list('user_id', flat=True)
 
-    expired = AccountClosureRequest.objects.filter(
-        status=AccountClosureRequest.STATUS_GRACE,
-        grace_ends_at__lte=timezone.now(),
-    ).exclude(user_id__in=held_user_ids)
-    for closure in expired:
+    now = timezone.now()
+    open_rows = AccountClosureRequest.objects.exclude(
+        user_id__in=held_user_ids,
+    ).order_by('grace_ends_at', 'pk')
+    expired = open_rows.filter(
+        status=AccountClosureRequest.STATUS_GRACE, grace_ends_at__lte=now,
+        erasure_stuck_at__isnull=True,
+    )
+    unfinished = open_rows.filter(
+        Q(erasure_next_attempt_at__isnull=True) | Q(erasure_next_attempt_at__lte=now),
+        status=AccountClosureRequest.STATUS_DELETING,
+        erasure_stuck_at__isnull=True,
+    ).exclude(maybe_running_in_previous_release())
+    batch = int(gdpr_settings.ERASURE_RETRY_BATCH or 0)
+    if batch > 0:
+        unfinished = unfinished[:batch]
+    # Read both before running either: what fails now is not due again now.
+    due = [*unfinished, *expired]
+    for closure in due:
         try:
             gdpr_orchestrator.execute_deletion(closure)
         except Exception as e:
-            logger.error('execute_deletion failed [user=%s]: %s', closure.user_id, e)
+            logger.error(
+                'execute_deletion failed [closure=%s error=%s]', closure.pk, type(e).__name__,
+            )
+    refresh_erasure_gauges()
 
 
 # ---------------------------------------------------------------------------

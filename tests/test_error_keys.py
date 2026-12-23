@@ -28,6 +28,7 @@ import os
 import re
 from pathlib import Path
 
+import pytest
 from django.core.management import call_command
 from stapel_core.django.api.errors import REMEDIATION_VOCAB
 
@@ -40,6 +41,7 @@ def _generate(out: Path) -> None:
     call_command("generate_error_keys", "--out", str(out), stdout=io.StringIO())
 
 
+@pytest.mark.contract_drift
 def test_error_keys_have_no_drift(tmp_path):
     if os.environ.get("STAPEL_REGEN_ERROR_KEYS"):
         _generate(ERRORS_JSON)

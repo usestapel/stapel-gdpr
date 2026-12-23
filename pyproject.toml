@@ -70,6 +70,11 @@ target-version = "py311"
 select = ["E", "F", "W"]
 ignore = ["E501"]
 
+[tool.pytest.ini_options]
+markers = [
+    "contract_drift: compares committed artifacts emitted under the current core; not run on the core-floor job",
+]
+
 [tool.coverage.run]
 omit = [
     "*/tests/*",

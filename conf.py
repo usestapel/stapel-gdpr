@@ -53,6 +53,21 @@ Configure in Django settings::
         # Grace given to an owner before its erasure part is marked timed
         # out (a timed-out part blocks DELETED just like a failed one).
         "OWNER_TIMEOUT_HOURS": 24,
+        # Failed attempts an account erasure gets before the worker stops and
+        # marks it stuck (`gdpr_stuck_erasures` lists and re-drives those).
+        # Spaced 15 min doubling to 24 h: ten failures take about 3.5 days.
+        # Counted separately for the local work and for the remote receipts.
+        "ERASURE_MAX_ATTEMPTS": 10,
+        # Unfinished erasures one worker run takes, oldest first; 0 = no
+        # limit. Closures whose grace just ended are not counted.
+        "ERASURE_RETRY_BATCH": 100,
+        # The stop switch for account closures. False: no account erasure is
+        # started, retried or certified by this process, and no silent owner
+        # is asked again. Receipts are still stored, closures can still be
+        # opened and cancelled. For a rollout or an incident; gdpr.W017 while
+        # off. Entity erasures are not covered. Anything but a boolean or
+        # 1/true/yes/on/0/false/no/off counts as off and is gdpr.E019.
+        "ACCOUNT_CLOSURE_PROCESSING_ENABLED": True,
         # How long an owner may stay silent after `probe_data_owners` before
         # gdpr.W006 reports it at boot. Silence is a finding, not a log line:
         # an owner that never answers is an owner whose erasures will time
@@ -156,9 +171,29 @@ Configure in Django settings::
         # Start a closure even when no session-revocation seam resolves.
         # The user's live access tokens keep working until they expire.
         "ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION": False,
+        # Accept that a closure can be reported erased while the user row at
+        # the issuer, in another project, stays as it was. Without it such a
+        # deployment does not pass `manage.py check` (gdpr.E021); with it
+        # gdpr.W022 stays, and the erasures are marked `issuer_unconfirmed`.
+        # Takes the same words as ACCOUNT_CLOSURE_PROCESSING_ENABLED;
+        # anything else counts as not accepted.
+        "ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE": False,
     }
 """
 from stapel_core.conf import AppSettings
+
+_BOOLEAN_WORDS = {
+    **dict.fromkeys(("1", "true", "yes", "on"), True),
+    **dict.fromkeys(("0", "false", "no", "off"), False),
+}
+
+
+def parse_switch(value) -> bool | None:
+    """A boolean or a boolean word as a bool; None when it is neither."""
+    if isinstance(value, bool):
+        return value
+    return _BOOLEAN_WORDS.get(str(value).strip().lower())
+
 
 gdpr_settings = AppSettings(
     "STAPEL_GDPR",
@@ -171,6 +206,9 @@ gdpr_settings = AppSettings(
         ],
         "ERASURE_SLA_DAYS": 30,
         "OWNER_TIMEOUT_HOURS": 24,
+        "ERASURE_MAX_ATTEMPTS": 10,
+        "ERASURE_RETRY_BATCH": 100,
+        "ACCOUNT_CLOSURE_PROCESSING_ENABLED": True,
         "OWNER_ALIVE_MAX_AGE_HOURS": 48,
         "ERASURE_AUTHORIZER": "",
         "SUBPROCESSORS": [],
@@ -188,7 +226,14 @@ gdpr_settings = AppSettings(
         "REREG_SALT": "",
         "ALLOW_ERASURE_WITHOUT_RECEIPTS": False,
         "ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION": False,
+        "ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE": False,
     },
+    # Read through parse_switch, so that a typo is seen and gets the safe
+    # answer; core would replace it with the default.
+    env_raw=(
+        "ACCOUNT_CLOSURE_PROCESSING_ENABLED",
+        "ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE",
+    ),
 )
 
-__all__ = ["gdpr_settings"]
+__all__ = ["gdpr_settings", "parse_switch"]

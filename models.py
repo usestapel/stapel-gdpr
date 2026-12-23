@@ -194,10 +194,27 @@ class AccountClosureRequest(models.Model):
     # True when DELETED was reached through ALLOW_ERASURE_WITHOUT_RECEIPTS
     # instead of through a receipt from every declared owner.
     completeness_waived = models.BooleanField(default=False)
+    # True when DELETED was reached in a project that is not known to hold the
+    # issuer's user table (lifecycle.issuer_confirmed). Null: not DELETED, or
+    # DELETED by a release that did not record it.
+    issuer_unconfirmed = models.BooleanField(null=True, blank=True)
     # When the primary users.User row itself was erased (anonymized or
     # deleted). Unset means the person is still on file whatever the
     # providers reported, so DELETED is refused.
     identity_erased_at = models.DateTimeField(null=True, blank=True)
+    # Retry state of the erasure itself (status DELETING). Failures counted
+    # in the current phase: local work first, then the remote receipts.
+    erasure_attempts = models.PositiveIntegerField(default=0, db_default=0)
+    # When the worker may take this closure next. While a run is in progress
+    # this is the expiry of its claim. Null means due now.
+    erasure_next_attempt_at = models.DateTimeField(null=True, blank=True)
+    # Token of the run in progress; empty when nobody is working on it.
+    erasure_claim = models.CharField(max_length=36, blank=True, default='', db_default='')
+    # What failed last: "<provider>:<exception class>", never a message.
+    erasure_last_error = models.CharField(max_length=255, blank=True, default='', db_default='')
+    # Set when ERASURE_MAX_ATTEMPTS ran out or an automatic erasure would be
+    # wrong. The status stays as it is and an operator has to decide.
+    erasure_stuck_at = models.DateTimeField(null=True, blank=True)
     initiated_at  = models.DateTimeField(auto_now_add=True)
     grace_ends_at = models.DateTimeField()    # +30 days
     deleted_at    = models.DateTimeField(null=True, blank=True)
@@ -210,6 +227,24 @@ class AccountClosureRequest(models.Model):
         if not self.pk and not self.grace_ends_at:
             self.grace_ends_at = timezone.now() + timedelta(days=30)
         super().save(*args, **kwargs)
+
+    @property
+    def is_erasure_stuck(self) -> bool:
+        """True when the worker gave up and waits for an operator.
+
+        In ``grace`` when the account was reactivated before its erasure began.
+        """
+        return self.erasure_stuck_at is not None and self.status in (
+            self.STATUS_GRACE, self.STATUS_DELETING,
+        )
+
+    @classmethod
+    def unfinished_erasures(cls):
+        """Closures being erased, and those stopped in ``grace`` as stuck."""
+        return cls.objects.filter(
+            models.Q(status=cls.STATUS_DELETING)
+            | models.Q(status=cls.STATUS_GRACE, erasure_stuck_at__isnull=False),
+        )
 
     @property
     def erasure(self):
@@ -410,13 +445,16 @@ class ErasureRequest(models.Model):
         person looked. A request is COMPLETE here only when it is DELETED,
         no owner is unanswered, and completeness was not waived through
         ``ALLOW_ERASURE_WITHOUT_RECEIPTS``; TIMEOUT — and a waived DELETED —
-        are INCOMPLETE, in that word, wherever the state is published.
+        are INCOMPLETE, in that word, wherever the state is published. So is an
+        account whose issuer is not known to be in this project.
         """
         if self.state == self.STATE_TIMEOUT:
             return self.OUTCOME_INCOMPLETE
         if self.state != self.STATE_DELETED:
             return self.OUTCOME_PENDING
         if self.completeness_waived or self.unreceipted_owners:
+            return self.OUTCOME_INCOMPLETE
+        if self.closure_id is not None and self.closure.issuer_unconfirmed:
             return self.OUTCOME_INCOMPLETE
         return self.OUTCOME_COMPLETE
 

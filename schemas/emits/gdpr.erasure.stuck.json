@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gdpr.erasure.stuck",
+  "description": "An account erasure will not be retried until an operator acts: its attempts ran out, or it may not go on automatically (last_error says which). An unmet erasure obligation, not a closed case. Emitted once per transition; a re-driven closure that gets stuck again emits it again. Names the closure only, never the user.",
+  "type": "object",
+  "required": ["closure_id", "correlation_id", "attempts", "last_error", "stuck_at"],
+  "properties": {
+    "closure_id":     { "type": "integer" },
+    "correlation_id": { "type": "string" },
+    "attempts":       { "type": "integer", "minimum": 0 },
+    "last_error":     { "type": "string" },
+    "stuck_at":       { "type": "string", "format": "date-time" }
+  },
+  "additionalProperties": false
+}

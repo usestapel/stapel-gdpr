@@ -7,10 +7,9 @@ observers a host wires onto the user row ever fire — including stapel-auth's
 activation observer, the single place that announces ``user.deactivated``.
 The consequence was not cosmetic: nothing revoked the user's sessions, so
 every access token minted before the closure kept working for its full
-lifetime, and a service that syncs the user row from a JWT claim could write
-``is_active=True`` straight back over the closure.
+lifetime.
 
-Three things close that, and they are separate on purpose:
+Four things close that, and they are separate on purpose:
 
 1. :func:`set_active` writes through the model instance, so every registered
    observer sees the transition (stapel-auth's included) and the events it
@@ -21,9 +20,10 @@ Three things close that, and they are separate on purpose:
    ``ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION``.
 3. :func:`access_state` is the server-side answer to "is this account
    closed?", read from the closure row rather than from ``is_active``.
-   ``is_active`` is a claim a stale token can flip back; the closure row is
-   not, so the gate in :mod:`stapel_gdpr.guards` keeps refusing a deleting
-   account even if something re-activates the user behind our back.
+   ``is_active`` is a plain flag that an admin or a script can set (a token
+   cannot: stapel-core does not sync it from the claim), so the gate in
+   :mod:`stapel_gdpr.guards` keeps refusing a deleting account even if
+   something re-activates the user behind our back.
 4. :func:`erase_identity` erases the primary user row itself. Providers
    deleted their own adjunct tables and every one of them left ``users.User``
    — email, phone, password hash — untouched, because the row belonged to
@@ -77,6 +77,9 @@ __all__ = [
     "access_state",
     "erase_identity",
     "is_access_denied",
+    "issuer_confirmed",
+    "issuer_location",
+    "is_user_active",
     "revoke_sessions",
     "set_active",
 ]
@@ -107,6 +110,20 @@ def set_active(user_id, active: bool, *, reason: str | None = None) -> bool:
         if hasattr(user, "_stapel_auth_deactivation_reason"):
             delattr(user, "_stapel_auth_deactivation_reason")
     return True
+
+
+def is_user_active(user_id) -> bool:
+    """True when the account's own ``is_active`` flag is up.
+
+    A closure clears it and only a cancellation sets it again, so on a closure
+    that is being erased a set flag means somebody reopened the account. Logins
+    prove nothing here: a user in grace may log in to cancel. A deleted row is
+    not active.
+
+    This reads the local user table. In a split fleet that is this service's
+    own copy: an account restored only in the auth service is not seen.
+    """
+    return get_user_model().objects.filter(pk=user_id, is_active=True).exists()
 
 
 def _resolve_revoker():
@@ -184,6 +201,58 @@ def revoke_sessions(user_id, *, emit=None) -> str:
 
         emit_action(SESSIONS_REVOKED_ACTION, payload, key=str(user_id))
     return strategy
+
+
+#: Where the user table that sessions and tokens are issued from lives.
+ISSUER_STAPEL_AUTH = "stapel_auth"
+#: This project's own, as far as its settings can show.
+ISSUER_LOCAL = "local"
+#: Another project's, or this one's without anything that says so.
+ISSUER_UNCONFIRMED = "unconfirmed"
+
+
+def issuer_location() -> str:
+    """Is the issuer's user table the one a closure deactivates and erases?
+
+    Known with stapel-auth in this project. A host with an issuer of its own is
+    recognised by two things together: nothing marks this process as a consumer
+    of another issuer (it mirrors users from tokens, applies stapel-auth's user
+    projection, or can verify tokens but not sign them), and closing an account
+    revokes sessions from here (``SESSION_REVOKER`` or an in-process subscriber;
+    or the host has accepted that nothing does).
+
+    The second is asked for because the first is only an absence of evidence.
+    """
+    from django.apps import apps
+    from django.conf import settings
+
+    if apps.is_installed("stapel_auth"):
+        return ISSUER_STAPEL_AUTH
+
+    def configured(name):
+        return bool(getattr(settings, name, None) or getattr(settings, f"{name}_PATH", None))
+
+    if (
+        _core_identity.mirrors_identities()
+        or apps.is_installed("stapel_auth.projection")
+        or (configured("JWT_PUBLIC_KEY") and not configured("JWT_PRIVATE_KEY"))
+    ):
+        return ISSUER_UNCONFIRMED
+
+    try:
+        _, strategy = _resolve_revoker()
+    except Exception:  # an unimportable SESSION_REVOKER is gdpr.E002
+        return ISSUER_UNCONFIRMED
+    if strategy in ("configured", "comm_inprocess") or (
+        strategy == "none" and gdpr_settings.ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION
+    ):
+        return ISSUER_LOCAL
+    return ISSUER_UNCONFIRMED
+
+
+def issuer_confirmed() -> bool:
+    """False when an erasure here may leave the issuer's user row as it was."""
+    return issuer_location() != ISSUER_UNCONFIRMED
 
 
 #: Identity-bearing fields the anonymize strategy scrubs when the deployment's

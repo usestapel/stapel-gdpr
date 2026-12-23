@@ -96,6 +96,7 @@ def test_triad_is_committed():
         assert (DOCS / name).is_file(), f"missing docs/{name} — run `make contract`"
 
 
+@pytest.mark.contract_drift
 def test_triad_has_no_drift(tmp_path):
     _emit(tmp_path)
     for name in TRIAD:

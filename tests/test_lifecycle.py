@@ -7,9 +7,9 @@ The defect had three moving parts and each one gets a test here:
   them) was told;
 * nothing revoked the user's sessions, so every access token minted before
   the closure kept working;
-* "closed" was read off ``is_active``, a flag a component syncing a user from
-  a JWT claim can write straight back — which turned a stale token into an
-  account-reopening tool.
+* "closed" was read off ``is_active``, a flag other code can write back; at
+  the time stapel-core did so from a JWT claim, which turned a stale token
+  into an account-reopening tool.
 """
 import uuid
 
@@ -178,11 +178,10 @@ class TestClosedAccountIsDeniedServerSide:
     def test_reactivated_flag_does_not_reopen_a_deleting_account(
         self, settings, authed_client, user, fake_provider, revocations,
     ):
-        """The stale-token scenario, from this library's side.
+        """Something wrote is_active=True back onto the row.
 
-        Something wrote is_active=True back onto the row (that is stapel-core's
-        half of the finding). The account must still be refused, because the
-        gate reads the closure row, which no token can write.
+        The account must still be refused, because the gate reads the closure
+        row.
         """
         settings.STAPEL_GDPR = gdpr_conf(DATA_OWNERS=["fake", "profiles"])
         closure = gdpr_orchestrator.initiate_closure(user.pk)
