@@ -194,6 +194,10 @@ class AccountClosureRequest(models.Model):
     # True when DELETED was reached through ALLOW_ERASURE_WITHOUT_RECEIPTS
     # instead of through a receipt from every declared owner.
     completeness_waived = models.BooleanField(default=False)
+    # True when DELETED was reached in a project that is not known to hold the
+    # issuer's user table (lifecycle.issuer_confirmed). Null: not DELETED, or
+    # DELETED by a release that did not record it.
+    issuer_unconfirmed = models.BooleanField(null=True, blank=True)
     # When the primary users.User row itself was erased (anonymized or
     # deleted). Unset means the person is still on file whatever the
     # providers reported, so DELETED is refused.
@@ -441,13 +445,16 @@ class ErasureRequest(models.Model):
         person looked. A request is COMPLETE here only when it is DELETED,
         no owner is unanswered, and completeness was not waived through
         ``ALLOW_ERASURE_WITHOUT_RECEIPTS``; TIMEOUT — and a waived DELETED —
-        are INCOMPLETE, in that word, wherever the state is published.
+        are INCOMPLETE, in that word, wherever the state is published. So is an
+        account whose issuer is not known to be in this project.
         """
         if self.state == self.STATE_TIMEOUT:
             return self.OUTCOME_INCOMPLETE
         if self.state != self.STATE_DELETED:
             return self.OUTCOME_PENDING
         if self.completeness_waived or self.unreceipted_owners:
+            return self.OUTCOME_INCOMPLETE
+        if self.closure_id is not None and self.closure.issuer_unconfirmed:
             return self.OUTCOME_INCOMPLETE
         return self.OUTCOME_COMPLETE
 

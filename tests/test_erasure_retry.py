@@ -832,7 +832,9 @@ def test_the_migration_reverses_and_leaves_a_deleting_row_due(settings, user, pr
 
     with connection.schema_editor() as editor:
         migration.unapply(before.clone(), editor)
-    assert {c for c in current if c.startswith("erasure_")} == current - columns()
+    assert {c for c in current if c.startswith("erasure_")} | {"issuer_unconfirmed"} == (
+        current - columns()
+    )
     with connection.schema_editor() as editor:
         migration.apply(before.clone(), editor)
     assert columns() == current

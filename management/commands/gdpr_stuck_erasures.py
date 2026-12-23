@@ -16,7 +16,12 @@ three, unless ``--erase-active-user`` says that the account is to be erased
 anyway; an active one is then deactivated and its sessions are revoked first.
 
 While ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is off the listing says so and a re-drive
-is refused.
+is refused. That is the value this command read; a running worker keeps the one
+it started with (gauge ``gdpr_account_closure_processing_enabled``).
+
+``reported erased, issuer not confirmed: N`` counts accounts erased in a project
+that is not known to hold the issuer's user table (``gdpr.E021``). The user row
+there may still exist. It does not change the exit code.
 
 Exit codes:
 
@@ -32,7 +37,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from stapel_gdpr.errors import SessionRevocationUnavailable
-from stapel_gdpr.lifecycle import is_user_active
+from stapel_gdpr.lifecycle import is_user_active, issuer_confirmed
 from stapel_gdpr.metrics import refresh_erasure_gauges
 from stapel_gdpr.models import AccountClosureRequest, ErasureRequest
 from stapel_gdpr.orchestrator import closure_processing_enabled, gdpr_orchestrator
@@ -80,7 +85,8 @@ class Command(BaseCommand):
             raise CommandError(f'closure {closure_id} not re-driven: {e}')
         refresh_erasure_gauges()
         if closure.status == AccountClosureRequest.STATUS_DELETED:
-            self.stdout.write(f'closure {closure_id}: erased')
+            suffix = ' (issuer not confirmed)' if closure.issuer_unconfirmed else ''
+            self.stdout.write(f'closure {closure_id}: erased{suffix}')
         elif self._awaiting_receipts(closure):
             self.stdout.write(f'closure {closure_id}: awaiting receipts')
         else:
@@ -98,7 +104,13 @@ class Command(BaseCommand):
 
     def _list(self, include_pending):
         if not closure_processing_enabled():
-            self.stdout.write('account closure processing: disabled')
+            self.stdout.write(
+                'account closure processing: disabled (as read by this command; '
+                'running workers keep the value they started with)'
+            )
+        unconfirmed = AccountClosureRequest.objects.filter(issuer_unconfirmed=True).count()
+        if unconfirmed or not issuer_confirmed():
+            self.stdout.write(f'reported erased, issuer not confirmed: {unconfirmed}')
         rows = AccountClosureRequest.unfinished_erasures().order_by('grace_ends_at', 'pk')
         stuck = rows.filter(erasure_stuck_at__isnull=False)
         for closure in rows if include_pending else stuck:

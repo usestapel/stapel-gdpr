@@ -5,7 +5,9 @@
 minor: account erasures are retried until they complete or need an operator.
 **Read "Upgrade" before deploying: do not let 0.9.6 and this release erase at
 the same time, and expect the first run to resume every unfinished erasure.**
-One additive, reversible migration (`0008_closure_erasure_retry`: five columns
+A deployment where stapel-gdpr runs in another project than the issuer does
+not pass `manage.py check` until it accepts what that means (`gdpr.E021`).
+One additive, reversible migration (`0008_closure_erasure_retry`: six columns
 on `AccountClosureRequest`, no backfill, database defaults on the NOT NULL
 ones). No new schedule entry.
 
@@ -52,21 +54,37 @@ rollout. A rolling deploy with processing on is **not** safe for this release.
    One hourly run takes at most `ERASURE_RETRY_BATCH` (100) of these closures,
    oldest first; closures whose grace period ended meanwhile come on top.
 3. **Deploy with `ACCOUNT_CLOSURE_PROCESSING_ENABLED=false`** in every process
-   of this release, and run `migrate`. A rolling deploy is fine here.
+   of this release, and run `migrate`. Upgrade the gdpr consumers first. A
+   rolling deploy is fine here.
+   Run `manage.py check` on the new image **before** that: `gdpr.E021` stops
+   `check` and `migrate` where stapel-auth is not in this project and nothing
+   shows that the project is its own issuer. An own issuer sets
+   `SESSION_REVOKER`; a split deployment reads "Known limits" and decides about
+   `ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE`.
    `gdpr.W017` is expected; `gdpr.E019` means that the value was not understood
    (it counts as off). `migrate` may also print `gdpr.W018` (below). Then
    `manage.py gdpr_stuck_erasures --pending` must print `account closure
-   processing: disabled` and lists every closure in `deleting`.
+   processing: disabled` and lists every closure in `deleting`. That is the
+   value the command itself read; a running worker keeps the one it started
+   with, shown by the gauge `gdpr_account_closure_processing_enabled`.
    **Look for `user=active` and `cancelled=yes`**: accounts reopened by hand, by
    support for example, and closures that were cancelled. They are not erased;
    they become stuck and wait for a decision. An account that must not be
    erased and is *not* marked needs a `LegalHold` now; the worker skips held
    accounts.
-4. **Split deployments only: ask the auth service.** Skip this if this service
-   and auth share one user table. Otherwise `user=active` reads this service's
-   own copy of the row, and an account that support restored in auth alone
-   looks closed here **and would be erased**. Take the ids from the gdpr
-   database:
+4. **Split deployments only: ask the auth service.** A deployment where
+   stapel-gdpr runs inside the issuer's (auth) service counts as a monolith for
+   this step: skip it.
+
+   Run stapel-gdpr in the same Django project as stapel-auth. Elsewhere, auth's
+   user row is neither deactivated nor erased, its sessions are not revoked on
+   closure unless you subscribe to `user.sessions_revoked` or set
+   `SESSION_REVOKER` (new check `gdpr.W020`), and the closure can still be
+   reported erased (new check `gdpr.E021`).
+
+   There, `user=active` reads this service's own copy of the row, and an
+   account that support restored in auth alone looks closed here **and would be
+   erased**. Take the ids from the gdpr database:
 
    ```sql
    SELECT id AS closure_id, user_id, status, initiated_at, grace_ends_at
@@ -93,14 +111,15 @@ rollout. A rolling deploy with processing on is **not** safe for this release.
    `is_active` is true there for **every** closure and proves nothing. Then
    compare with the support records, and look at the rows whose `last_login` is
    later than `initiated_at`; the restore itself leaves no date in this table.
+   An old `last_login` does not prove that the account is unused: it is stamped
+   only when a session is issued, and a token refresh does not move it.
    If in doubt, place a hold: it can be released, an erasure cannot be undone.
 
    Repeat this for closures whose grace period ends later, or make support
    restore accounts by cancelling the closure: this release does not ask auth.
 5. **Confirm that no 0.9.6 process is left**: workers, beat, consumers, web,
-   and shells or cron jobs on the old image. Upgrade the gdpr consumers first.
-   No 0.9.6 consumer may remain: it does not know the switch and can certify an
-   erasure during the pause.
+   and shells or cron jobs on the old image. No 0.9.6 consumer may remain: it
+   does not know the switch and can certify an erasure during the pause.
 6. **Enable**: remove `ACCOUNT_CLOSURE_PROCESSING_ENABLED=false`, restart, put
    the schedule entry back. Check that `gdpr_account_closure_processing_enabled`
    is 1. A closure that an old worker left unfinished less than an hour ago is
@@ -120,15 +139,31 @@ rollout. A rolling deploy with processing on is **not** safe for this release.
    the closure and the exception class; they no longer carry the user id or the
    exception text.
 
-Going back to 0.9.6 is the same problem in reverse: switch processing off and
-stop the workers first. 0.9.6 also ignores the stuck mark and erases reopened
-accounts: put a `LegalHold` on every closure you want to keep.
+#### Rolling back
 
-Known limit: a retry runs an owner again, and an owner that replaces the user
-id by a pseudonym in a uniquely constrained column fails on every retry if the
-account wrote new rows after the first attempt (`courses` certificates,
-`referrals`). Such a closure ends up stuck with that owner, or the event
-delivery that reached it, in `last_error`; remove the new rows and re-drive it.
+**Rolling this release back is not safe without a `LegalHold` on every closure
+you want to keep**: 0.9.6 ignores the stuck mark and erases reopened and
+cancelled accounts. Place the holds, switch processing off and stop the workers
+before the first 0.9.6 process starts; the two releases must not erase at the
+same time in this direction either.
+
+#### Known limits
+
+- **stapel-gdpr in another project than the issuer.** A closure deactivates and
+  erases the user row of the project it runs in. When that is not the issuer's,
+  the following remains at the issuer: the user row with its e-mail, phone and
+  name, still active; and, until the erasure request reaches it, its sessions,
+  unless `SESSION_REVOKER` is set or something consumes `user.sessions_revoked`.
+  stapel-auth as a remote owner answers the erasure request by deleting its own
+  records (sessions, devices, passkeys, linked accounts, audit log) and sends a
+  receipt; it does not erase the user row. The closure can therefore reach
+  `deleted`. From this release such closures are marked `issuer_unconfirmed`.
+- A retry runs an owner again, and an owner that replaces the user id by a
+  pseudonym in a uniquely constrained column fails on every retry if the
+  account wrote new rows after the first attempt (`courses` certificates,
+  `referrals`). Such a closure ends up stuck with that owner, or the event
+  delivery that reached it, in `last_error`; remove the new rows and re-drive
+  it.
 
 ### Fixed — an account erasure that failed is retried until it completes
 
@@ -170,6 +205,23 @@ delivery that reached it, in `last_error`; remove the new rows and re-drive it.
 - New check `gdpr.W018` (database): how many accounts were reported erased
   without a receipt from a local owner that is registered now. A count per
   owner; nothing is repaired.
+- New check `gdpr.E021`: stapel-auth is not in this project and nothing shows
+  that the issuer's user table is. An own issuer passes when no setting marks
+  the project as a consumer (`JWT_CREATE_USERS_FROM_TOKEN`, the
+  `stapel_auth.projection` app, a JWT public key without the private one) and it
+  settles session revocation itself (`SESSION_REVOKER`, an in-process subscriber
+  of `user.sessions_revoked`, or `ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION`);
+  the info message `gdpr.I023` then says what was assumed. Otherwise
+  `ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE` (default `False`) accepts the limit and
+  leaves the warning `gdpr.W022` on every start.
+- An account erased in such a project is marked, accepted or not:
+  `AccountClosureRequest.issuer_unconfirmed` (null on closures completed by
+  earlier releases), outcome `incomplete` instead of `complete` on the status
+  endpoints, a line in `gdpr_stuck_erasures`, and the gauge
+  `gdpr_account_closures_issuer_unconfirmed`.
+- New check `gdpr.W020`: comm runs over a broker, no `SESSION_REVOKER` is set
+  and stapel-auth is not in this project, so the revocation of a closed
+  account's sessions is announced but not confirmed.
 
 ### Changed
 
@@ -215,7 +267,8 @@ delivery that reached it, in `last_error`; remove the new rows and re-drive it.
   failed again.
 - Metrics, refreshed by every worker run: gauges `gdpr_closure_erasures{state}`
   and `gdpr_closure_erasure_oldest_age_seconds{state}` (`pending`, `stuck`),
-  `gdpr_account_closure_processing_enabled`, counter
+  `gdpr_account_closure_processing_enabled`,
+  `gdpr_account_closures_issuer_unconfirmed`, counter
   `gdpr_closure_erasure_failures_total{provider}`.
 
 ## [0.9.6] — 2026-12-09

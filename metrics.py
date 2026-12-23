@@ -6,6 +6,8 @@
 ``gdpr_closure_erasure_oldest_age_seconds{state}``  gauge — how long ago the
     grace period of the oldest one ended.
 ``gdpr_closure_erasure_failures_total{provider}``   counter — failed attempts.
+``gdpr_account_closures_issuer_unconfirmed``        gauge — accounts reported
+    erased in a project not known to hold the issuer's user table.
 ``gdpr_account_closure_processing_enabled``         gauge — 0 while
     ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is off.
 
@@ -22,6 +24,7 @@ logger = logging.getLogger(__name__)
 ERASURES_METRIC = 'gdpr_closure_erasures'
 OLDEST_AGE_METRIC = 'gdpr_closure_erasure_oldest_age_seconds'
 ENABLED_METRIC = 'gdpr_account_closure_processing_enabled'
+UNCONFIRMED_METRIC = 'gdpr_account_closures_issuer_unconfirmed'
 FAILURES_METRIC = 'gdpr_closure_erasure_failures_total'
 
 STATE_PENDING = 'pending'
@@ -52,6 +55,12 @@ def refresh_erasure_gauges() -> None:
         metrics.gauge(
             ENABLED_METRIC, int(closure_processing_enabled()),
             description='1 while account erasures are processed, 0 while switched off',
+            multiprocess_mode='livemostrecent',
+        )
+        metrics.gauge(
+            UNCONFIRMED_METRIC,
+            AccountClosureRequest.objects.filter(issuer_unconfirmed=True).count(),
+            description='Accounts reported erased, issuer not confirmed',
             multiprocess_mode='livemostrecent',
         )
         now = timezone.now()

@@ -51,6 +51,7 @@ a working default.
 | REMOTE_DELETION_SERVICES | env | Legacy pre-registry list of services that must confirm erasure; folded into `DATA_OWNERS` as `kind='remote'` entries claiming `account`. | no | `[]` |
 | ALLOW_ERASURE_WITHOUT_RECEIPTS | env | Escape hatch: mark an erasure `deleted` without a full set of receipts, recorded as `completeness_waived` and warned about by `gdpr.W003`. Turns a proven erasure back into a hopeful one. | no | `False` |
 | ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION | env | Escape hatch: close accounts with no revocation seam, leaving every pre-closure access token valid until it expires. `gdpr.W003`. | no | `False` |
+| ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE | env | Escape hatch: accept that stapel-gdpr runs in another project than the issuer, so a closure leaves the issuer's user row as it was and can still be reported erased. Unset, such a deployment is the boot error `gdpr.E021`; set, the warning `gdpr.W022` stays. Its erasures are marked `issuer_unconfirmed` either way. Not needed by a project with an issuer of its own. Takes a boolean or `1/true/yes/on/0/false/no/off`; anything else counts as not accepted. | no | `False` |
 
 ### Flat Django settings this module also reads
 

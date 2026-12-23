@@ -28,7 +28,7 @@ from stapel_core.gdpr import (
 )
 
 from . import export_store, lifecycle, metrics
-from .conf import gdpr_settings
+from .conf import gdpr_settings, parse_switch
 from .models import (
     AccountClosureRequest,
     DataExportPart,
@@ -108,19 +108,12 @@ DISABLED_LOG_INTERVAL = 600.0
 _disabled_logged_at: float | None = None
 
 
-_SWITCH_WORDS = {
-    **dict.fromkeys(('1', 'true', 'yes', 'on'), True),
-    **dict.fromkeys(('0', 'false', 'no', 'off'), False),
-}
 _unrecognised_logged: set[str] = set()
 
 
 def closure_processing_switch() -> bool | None:
     """``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` as written; None = not understood."""
-    value = gdpr_settings.ACCOUNT_CLOSURE_PROCESSING_ENABLED
-    if isinstance(value, bool):
-        return value
-    return _SWITCH_WORDS.get(str(value).strip().lower())
+    return parse_switch(gdpr_settings.ACCOUNT_CLOSURE_PROCESSING_ENABLED)
 
 
 def closure_processing_enabled() -> bool:
@@ -1547,17 +1540,21 @@ class GDPROrchestrator:
         closure.status                  = AccountClosureRequest.STATUS_DELETED
         closure.deleted_at              = completed_at
         closure.completeness_waived     = waived
+        closure.issuer_unconfirmed      = not lifecycle.issuer_confirmed()
         closure.erasure_claim           = ''
         closure.erasure_next_attempt_at = None
         closure.erasure_last_error      = ''
         closure.erasure_stuck_at        = None
         closure.save(update_fields=[
-            'status', 'deleted_at', 'completeness_waived', 'erasure_claim',
-            'erasure_next_attempt_at', 'erasure_last_error', 'erasure_stuck_at',
+            'status', 'deleted_at', 'completeness_waived', 'issuer_unconfirmed',
+            'erasure_claim', 'erasure_next_attempt_at', 'erasure_last_error',
+            'erasure_stuck_at',
         ])
         logger.info(
-            'GDPR account deletion completed [closure=%s correlation=%s registry=%s waived=%s]',
+            'GDPR account deletion completed [closure=%s correlation=%s registry=%s waived=%s '
+            'issuer_unconfirmed=%s]',
             closure.pk, closure.correlation_id, closure.registry_version, waived,
+            closure.issuer_unconfirmed,
         )
 
     def _finalize_locked(self, request: ErasureRequest) -> None:

@@ -111,7 +111,8 @@ class DsarRequestAdmin(admin.ModelAdmin):
 @admin.register(AccountClosureRequest)
 class AccountClosureRequestAdmin(StapelModelAdmin):
     list_display = ('user_id', 'trigger', 'status', 'initiated_at', 'grace_ends_at', 'deleted_at',
-                    'erasure_attempts', 'erasure_last_error', 'erasure_stuck_at')
+                    'erasure_attempts', 'erasure_last_error', 'erasure_stuck_at',
+                    'issuer_unconfirmed')
     list_filter  = ('status', 'trigger')
     search_fields = ('user_id', 'correlation_id')
 

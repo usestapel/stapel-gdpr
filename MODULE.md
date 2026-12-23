@@ -24,7 +24,7 @@ Stapel ground rules apply: modules never import each other; all cross-module com
 | Legal hold (Art. 17(3)) | `LegalHold` model, `LegalHold.is_held(user_id)`; Django admin | Blocks `initiate_closure` and `execute_deletion`; held users skipped by grace-period worker and retention cleanup |
 | Re-registration detection | `is_reregistration`, `store_hashes`, `compute_hash` (`reregistration.py`), `ReRegistrationHash` model | One purpose-bound keyed HMAC-SHA256 of normalized email/phone, 24-month retention (`RETENTION = 730 days`); hashes captured automatically before erasure. Rows written around `store_hashes` are `scheme='unverified'`, never match, and are reported by `gdpr.E004` |
 | Background workers | `tasks.py`: `run_data_export`, `sweep_pending_exports`, `process_expired_grace_periods`, `check_inactive_accounts`, `run_retention_cleanup`, `purge_expired_exports`, `reconcile_export_store`, `sweep_deletion_deadlines`, `probe_data_owners`, `sweep_dsar_deadlines`; `get_gdpr_beat_schedule()` | Celery tasks when celery is installed (`stapel-gdpr[celery]`), inline `InlineTask`s otherwise; host composes the beat schedule (or cron) explicitly |
-| Boot-time configuration checks | `checks.py` (`gdpr.E001/E002/W003/E004/W005/E006/W006/W007/W008/E009/E010/W011/W012/E013/W013/W014/W015/W016/W017/W018/E019`), registered from `apps.ready()` | `manage.py check` fails on a missing/stale data-owner inventory, an owner name no installed library declares (`E009`), an installed owner the inventory omits (`E010`), unverified hash rows, or an export root inside a served root (`E013` — a personal-data archive at an unauthenticated, cacheable URL), and warns on every open escape hatch, every deliberate owner opt-out (`W011`), every subject an owner erases and the host never asks about (`W012`), every owner that stopped answering probes (`W006`), every unacknowledged data-subject request (`W008`), an unnamed export root (`W013` — archives local to whichever process wrote them) peer export slices landing in a served `default_storage` (`W014`), an unwired `AccountClosureGuardMiddleware` (`W015`), and a requested notification type the in-process stapel-notifications does not register (`W016`) |
+| Boot-time configuration checks | `checks.py` (`gdpr.E001/E002/W003/E004/W005/E006/W006/W007/W008/E009/E010/W011/W012/E013/W013/W014/W015/W016/W017/W018/E019/W020/E021/W022/I023`), registered from `apps.ready()` | `manage.py check` fails on a missing/stale data-owner inventory, an owner name no installed library declares (`E009`), an installed owner the inventory omits (`E010`), unverified hash rows, or an export root inside a served root (`E013` — a personal-data archive at an unauthenticated, cacheable URL), and warns on every open escape hatch, every deliberate owner opt-out (`W011`), every subject an owner erases and the host never asks about (`W012`), every owner that stopped answering probes (`W006`), every unacknowledged data-subject request (`W008`), an unnamed export root (`W013` — archives local to whichever process wrote them) peer export slices landing in a served `default_storage` (`W014`), an unwired `AccountClosureGuardMiddleware` (`W015`), and a requested notification type the in-process stapel-notifications does not register (`W016`) |
 | Inactivity closure | `check_inactive_accounts` | 12-month inactivity → closure (`trigger='inactivity'`); warning notifications at 60 and 14 days before |
 | Microservices completion consumer | `manage.py consume_gdpr_completions` | Consumes `gdpr.export.completed` / `gdpr.delete.completed` bus events |
 
@@ -63,6 +63,7 @@ Public API (`stapel_gdpr.__all__`, lazily imported): `LegalHold`, `gdpr_orchestr
 | `EXPORT_BUCKET_PREFIX` | `"gdpr/{correlation_id}/"` | Prefix a peer service's `bucket_path` must start with before this service opens the object and copies its bytes into a user's download. Templated over the export's own correlation id, so a peer can only name a key belonging to the export it was asked about. `""` accepts any key (`gdpr.W007`); traversal, absolute and URL-shaped keys are refused either way. Checked at ingest (`mark_part_ready`) **and** at open (`_download_bucket_parts`), so a row written around the orchestrator is not readable either |
 | `ALLOW_ERASURE_WITHOUT_RECEIPTS` | `False` | Escape hatch: mark a closure `deleted` without a full set of receipts (recorded as `completeness_waived`, warned about by `gdpr.W003`) |
 | `ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION` | `False` | Escape hatch: close accounts with no revocation seam, leaving pre-closure access tokens valid until they expire |
+| `ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE` | `False` | Escape hatch: accept that the issuer's user row, in another project, is not erased — see [Where the issuer lives](#where-the-issuer-lives) |
 
 Flat Django settings this module also reads:
 
@@ -397,6 +398,12 @@ the user row. An account restored only in the auth service is not seen and is
 erased. Restore an account by cancelling its closure, not by setting the flag
 in auth.
 
+**Run stapel-gdpr in the same Django project as stapel-auth.** Elsewhere, auth's
+user row is neither deactivated nor erased, its sessions are not revoked on
+closure unless you subscribe to `user.sessions_revoked` or set
+`SESSION_REVOKER` (`gdpr.W020`), and the closure can still be reported erased.
+See [Where the issuer lives](#where-the-issuer-lives).
+
 A receipt that completes the set finalizes a stuck closure too. An active legal
 hold pauses retries without spending attempts.
 
@@ -423,7 +430,41 @@ Metrics, through `stapel_core.observability.metrics` (the deployment's
 | `gdpr_closure_erasures{state}` | gauge | Unfinished closures: `pending` or `stuck`. Alert on `stuck > 0` |
 | `gdpr_closure_erasure_oldest_age_seconds{state}` | gauge | Time since the oldest one's grace ended |
 | `gdpr_closure_erasure_failures_total{provider}` | counter | Failed attempts, by what failed |
-| `gdpr_account_closure_processing_enabled` | gauge | `0` while the stop switch is on |
+| `gdpr_account_closures_issuer_unconfirmed` | gauge | Accounts reported erased in a project not known to hold the issuer's user table |
+| `gdpr_account_closure_processing_enabled` | gauge | `0` while the stop switch is on, as the worker that ran last sees it |
+
+### Where the issuer lives
+
+A closure deactivates and erases the user row of the project it runs in. When
+the issuer (the service that signs users in) is another project, this remains
+there:
+
+- the user row, with its e-mail, phone and name, still active;
+- its sessions, until the erasure request reaches the issuer, unless
+  `SESSION_REVOKER` is set or something consumes `user.sessions_revoked`.
+
+stapel-auth as a remote owner deletes its own records (sessions, devices,
+passkeys, linked accounts, audit log) and sends a receipt, so the closure can
+reach `deleted`; it does not erase the user row.
+
+`lifecycle.issuer_location()` decides which case this project is:
+
+| Case | Recognised by | Check |
+|---|---|---|
+| Same project as stapel-auth | `stapel_auth` is installed | none |
+| Own issuer | Nothing marks the project as a consumer, **and** it settles session revocation itself: `SESSION_REVOKER`, an in-process subscriber of `user.sessions_revoked`, or `ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION` | info `gdpr.I023`, which states the assumption |
+| Not confirmed | Everything else, and always with `JWT_CREATE_USERS_FROM_TOKEN` on, the `stapel_auth.projection` app installed, or a JWT public key without the private one | error `gdpr.E021`; with `ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE` the warning `gdpr.W022` |
+
+`SESSION_REVOKER` alone proves nothing, because a split deployment sets it too.
+A split that shows none of the consumer marks (shared HS256 secret, users copied
+by the host's own code) and sets a revoker is taken for an own issuer; `I023` is
+the only sign of it.
+
+An erasure completed in the "not confirmed" case is marked, accepted or not:
+`AccountClosureRequest.issuer_unconfirmed` is true (null: completed before this
+was recorded), the outcome on the status endpoints is `incomplete`,
+`gdpr_stuck_erasures` prints `reported erased, issuer not confirmed: N`, and the
+gauge above counts it. Erase the user row at the issuer by other means.
 
 ### Stopping erasures
 
@@ -436,9 +477,18 @@ claim has expired (an hour at most).
 `STAPEL_GDPR["ACCOUNT_CLOSURE_PROCESSING_ENABLED"] = False`, or the environment
 variable `ACCOUNT_CLOSURE_PROCESSING_ENABLED=false`, stops the erasure of closed
 accounts, in an incident or during a rollout. It is read once, when a process
-starts, so restart the workers **and the consumers**. Confirm with
-`gdpr_stuck_erasures --pending`, which prints `account closure processing:
-disabled`.
+starts, so restart the workers **and the consumers**.
+
+Whose value you are looking at:
+
+- the gauge `gdpr_account_closure_processing_enabled` is the value **inside the
+  running worker**. Every run of `process_expired_grace_periods` sets it, also
+  one that is switched off, so after a restart it is current from the next
+  (hourly) run. The only other writer is `gdpr_stuck_erasures --redrive`, in its
+  own process and only when processing is on there. Consumers do not set it;
+- `gdpr_stuck_erasures` prints `account closure processing: disabled` as read by
+  **the command's own process**. It proves the configuration, not that a worker
+  was restarted.
 
 It takes a boolean or one of `1/true/yes/on`, `0/false/no/off` in any case.
 Anything else, blank included, counts as **off**, with an ERROR log line and the

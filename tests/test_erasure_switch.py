@@ -77,7 +77,10 @@ class TestSwitch:
             call_command("gdpr_redrive_timeouts", stdout=StringIO())
         with pytest.raises(ValueError, match="closure_processing_disabled"):
             gdpr_orchestrator.redrive_timed_out(1)
-        assert "account closure processing: disabled" in _command("--pending")[1]
+        assert (
+            "account closure processing: disabled (as read by this command; "
+            "running workers keep the value they started with)"
+        ) in _command("--pending")[1]
 
         switch(True)
         assert _run_worker(closure).status == DELETED
@@ -166,6 +169,11 @@ class TestSwitch:
         (record,) = caplog.records
         assert record.levelno == logging.ERROR
         assert "is not a boolean" in record.getMessage()
+
+    def test_none_in_the_settings_is_off(self, switch):
+        switch(None)
+        assert orchestrator.closure_processing_enabled() is False
+        assert [c.id for c in checks.check_closure_processing_enabled()] == ["gdpr.E019"]
 
     def test_unset_is_on(self, settings, monkeypatch):
         settings.STAPEL_GDPR = gdpr_conf()
@@ -320,6 +328,38 @@ class TestActiveUser:
         assert _events(user, "gdpr.erasure.requested") == 1
         closure.refresh_from_db()
         assert not closure.is_erasure_stuck
+
+
+@pytest.mark.django_db
+class TestIssuerNotConfirmed:
+    """stapel-gdpr runs in another project than the issuer."""
+
+    def test_an_erasure_is_marked_and_does_not_read_as_complete(
+        self, settings, user, providers, gauges,
+    ):
+        settings.JWT_CREATE_USERS_FROM_TOKEN = True
+        providers[1].failures = 1
+        closure = _run_worker(_due_closure(user))
+        assert closure.issuer_unconfirmed is None
+        assert "issuer not confirmed: 0" in _command()[1]
+
+        code, out = _command("--redrive", str(closure.pk))
+        assert (code, out) == (0, f"closure {closure.pk}: erased (issuer not confirmed)\n")
+        closure.refresh_from_db()
+        assert (closure.status, closure.issuer_unconfirmed) == (DELETED, True)
+        assert closure.completeness_waived is False
+        assert closure.erasure.outcome == ErasureRequest.OUTCOME_INCOMPLETE
+        assert gauges["gdpr_account_closures_issuer_unconfirmed", ()] == 1
+        assert _command() == (
+            0, "reported erased, issuer not confirmed: 1\nstuck erasures: 0\n",
+        )
+
+    def test_a_confirmed_one_is_not(self, user, providers, gauges):
+        closure = _run_worker(_due_closure(user))
+        assert (closure.status, closure.issuer_unconfirmed) == (DELETED, False)
+        assert closure.erasure.outcome == ErasureRequest.OUTCOME_COMPLETE
+        assert gauges["gdpr_account_closures_issuer_unconfirmed", ()] == 0
+        assert _command() == (0, "stuck erasures: 0\n")
 
 
 @pytest.mark.django_db

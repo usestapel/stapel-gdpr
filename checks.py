@@ -63,6 +63,13 @@ for that sentence to appear.
   erased, and closures whose grace ended are waiting.
 * ``gdpr.E019`` — ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is set to something
   that is not a boolean. It counts as off.
+* ``gdpr.W020`` — comm runs over a broker and nothing here revokes sessions
+  directly: whether anybody consumes ``user.sessions_revoked`` is unknown.
+* ``gdpr.E021`` — the issuer's user table is not known to be in this project,
+  so closing an account here leaves it untouched. ``gdpr.W022`` instead, on
+  every start, once ``ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE`` accepts that.
+* ``gdpr.I023`` — this project was taken for its own issuer, from its settings.
+  Says so because the settings cannot prove it.
 * ``gdpr.W018`` — accounts were reported erased without a receipt from a local
   owner that is registered now. It appeared after those erasures, so whatever
   it holds about them was never erased. Database-backed, a count only.
@@ -79,9 +86,9 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
-from django.core.checks import Error, Warning as CheckWarning, register
+from django.core.checks import Error, Info, Warning as CheckWarning, register
 
-from .conf import gdpr_settings
+from .conf import gdpr_settings, parse_switch
 from .declarations import (
     CANONICAL_SEAM,
     installed_owner_declarations,
@@ -98,6 +105,7 @@ __all__ = [
     "check_erased_without_local_owner",
     "check_closure_processing_enabled",
     "check_export_storage",
+    "check_issuer_location",
     "check_requested_notification_types",
     "check_reregistration_hashes",
     "register_checks",
@@ -243,6 +251,21 @@ def check_data_owner_registry(app_configs=None, **kwargs):
                         "subscribe to user.sessions_revoked."
                     ),
                     id="gdpr.W005",
+                )
+            )
+        elif strategy == "comm_broker":
+            problems.append(
+                CheckWarning(
+                    "Session revocation on account closure is not confirmed: the "
+                    "event user.sessions_revoked is emitted but nothing in this "
+                    "deployment is known to consume it.",
+                    hint=(
+                        "stapel-auth does not subscribe to it. Run stapel-gdpr in "
+                        "the same Django project as stapel-auth, or set "
+                        'STAPEL_GDPR["SESSION_REVOKER"]. If a service of yours '
+                        "does consume the event, silence this id."
+                    ),
+                    id="gdpr.W020",
                 )
             )
 
@@ -837,6 +860,63 @@ def check_closure_processing_enabled(app_configs=None, **kwargs):
     ]
 
 
+_ISSUER_UNCONFIRMED = (
+    "stapel-auth is not installed in this project, and nothing shows that the "
+    "issuer's user table is here. When an account is closed: the user row at "
+    "the issuer is neither deactivated nor erased; its sessions are not revoked "
+    "unless SESSION_REVOKER is set or something consumes user.sessions_revoked; "
+    "and the closure can still be reported erased."
+)
+
+
+def check_issuer_location(app_configs=None, **kwargs):
+    """``gdpr.E021`` / ``W022`` / ``I023`` — whose user row does a closure erase?"""
+    from .lifecycle import ISSUER_LOCAL, ISSUER_STAPEL_AUTH, issuer_location
+
+    location = issuer_location()
+    if location == ISSUER_STAPEL_AUTH:
+        return []
+    if location == ISSUER_LOCAL:
+        return [
+            Info(
+                "This project is treated as its own issuer: stapel-auth is not "
+                "installed, no setting marks it as a consumer of another issuer, "
+                "and it settles session revocation itself.",
+                hint="Wrong if sessions are issued by another project: a closure "
+                     "here would not reach the user row there.",
+                id="gdpr.I023",
+            )
+        ]
+    accepted = gdpr_settings.ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE
+    if parse_switch(accepted):
+        return [
+            CheckWarning(
+                _ISSUER_UNCONFIRMED,
+                hint="Accepted with ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE. Erasures "
+                     "completed here are marked issuer_unconfirmed.",
+                id="gdpr.W022",
+            )
+        ]
+    unread = (
+        f" Its current value {accepted!r} is not a boolean and counts as not accepted."
+        if parse_switch(accepted) is None else ""
+    )
+    return [
+        Error(
+            _ISSUER_UNCONFIRMED,
+            hint=(
+                "Run stapel-gdpr in the same Django project as stapel-auth. If this "
+                "project is itself the issuer, with its own authentication, set "
+                'STAPEL_GDPR["SESSION_REVOKER"] and leave JWT_CREATE_USERS_FROM_TOKEN '
+                "off. If the issuer is elsewhere and you erase the account there by "
+                "other means, accept the above with "
+                'STAPEL_GDPR["ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE"] = True.' + unread
+            ),
+            id="gdpr.E021",
+        )
+    ]
+
+
 def check_erased_without_local_owner(app_configs=None, databases=None, **kwargs):
     """``gdpr.W018`` — erased accounts a local owner was never asked about.
 
@@ -889,6 +969,7 @@ def register_checks() -> None:
     register(check_closure_guard_wired, "gdpr")
     register(check_requested_notification_types, "gdpr")
     register(check_closure_processing_enabled, "gdpr")
+    register(check_issuer_location, "gdpr")
     register(check_reregistration_hashes, "gdpr", "database")
     register(check_erased_without_local_owner, "gdpr", "database")
     register(check_data_owner_liveness, "gdpr", "database")
