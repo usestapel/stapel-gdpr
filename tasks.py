@@ -365,9 +365,16 @@ def sweep_dsar_deadlines() -> int:
 def process_expired_grace_periods():
     """Execute deletion for accounts whose 30-day grace period has elapsed.
 
+    Also retries every erasure left unfinished (status DELETING) once its next
+    attempt is due, until it completes or ``ERASURE_MAX_ATTEMPTS`` marks it
+    stuck. Overlapping runs are safe: each closure is claimed atomically.
+
     Users under an unreleased legal hold are skipped — their closure stays
     in GRACE until the hold is released (GDPR Art. 17(3)).
     """
+    from django.db.models import Q
+
+    from .metrics import refresh_erasure_gauges
     from .models import AccountClosureRequest, LegalHold
     from .orchestrator import gdpr_orchestrator
 
@@ -375,15 +382,23 @@ def process_expired_grace_periods():
         released_at__isnull=True,
     ).values_list('user_id', flat=True)
 
-    expired = AccountClosureRequest.objects.filter(
-        status=AccountClosureRequest.STATUS_GRACE,
-        grace_ends_at__lte=timezone.now(),
-    ).exclude(user_id__in=held_user_ids)
-    for closure in expired:
+    now = timezone.now()
+    due = AccountClosureRequest.objects.filter(
+        Q(status=AccountClosureRequest.STATUS_GRACE, grace_ends_at__lte=now)
+        | Q(
+            Q(erasure_next_attempt_at__isnull=True) | Q(erasure_next_attempt_at__lte=now),
+            status=AccountClosureRequest.STATUS_DELETING,
+            erasure_stuck_at__isnull=True,
+        ),
+    ).exclude(user_id__in=held_user_ids).order_by('grace_ends_at', 'pk')
+    for closure in due:
         try:
             gdpr_orchestrator.execute_deletion(closure)
         except Exception as e:
-            logger.error('execute_deletion failed [user=%s]: %s', closure.user_id, e)
+            logger.error(
+                'execute_deletion failed [closure=%s error=%s]', closure.pk, type(e).__name__,
+            )
+    refresh_erasure_gauges()
 
 
 # ---------------------------------------------------------------------------

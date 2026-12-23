@@ -17,6 +17,7 @@ from typing import Union
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from stapel_core.gdpr import (
@@ -25,7 +26,7 @@ from stapel_core.gdpr import (
     gdpr_registry,
 )
 
-from . import export_store, lifecycle
+from . import export_store, lifecycle, metrics
 from .conf import gdpr_settings
 from .models import (
     AccountClosureRequest,
@@ -60,6 +61,31 @@ class RedrivePlan:
     failed: list = field(default_factory=list)
     undeclared: list = field(default_factory=list)
     local_retry: bool = False
+
+
+#: Spacing of failed erasure attempts: base * 2**(attempts-1), capped.
+ERASURE_BACKOFF_BASE = timedelta(minutes=15)
+ERASURE_BACKOFF_CAP = timedelta(hours=24)
+#: How long one run owns a closure without renewing its claim. Renewed before
+#: every provider call, so it bounds a single provider, not the whole run.
+ERASURE_CLAIM_TTL = timedelta(hours=1)
+
+#: Prefix ``ErasurePart.record_receipt`` gives the receipt of an in-process
+#: provider that ran to the end — as opposed to one confirmed over comm.
+LOCAL_RECEIPT_PREFIX = 'local:'
+
+
+def _erasure_backoff(attempts: int) -> timedelta:
+    exponent = min(max(attempts - 1, 0), 16)
+    return min(ERASURE_BACKOFF_BASE * (2 ** exponent), ERASURE_BACKOFF_CAP)
+
+
+def _max_erasure_attempts() -> int:
+    return max(int(gdpr_settings.ERASURE_MAX_ATTEMPTS or 0), 1)
+
+
+class _ClaimLost(Exception):
+    """Another run took this closure over; the current one must stop."""
 
 
 #: Shape a remote-supplied ``bucket_path`` must have before this service will
@@ -575,15 +601,15 @@ class GDPROrchestrator:
         failing emit rolls the cancellation back rather than leaving a
         reactivated account nobody downstream was told about.
         """
-        closure = AccountClosureRequest.objects.filter(
-            user_id=user_id, status=AccountClosureRequest.STATUS_GRACE
-        ).first()
-        if not closure:
-            raise ValueError('no_active_closure')
-
         from stapel_core.comm import mutate_and_emit
 
         with mutate_and_emit() as emit:
+            # Locked, so a cancellation and the worker's claim cannot both win.
+            closure = AccountClosureRequest.objects.select_for_update().filter(
+                user_id=user_id, status=AccountClosureRequest.STATUS_GRACE
+            ).first()
+            if not closure:
+                raise ValueError('no_active_closure')
             closure.status       = AccountClosureRequest.STATUS_CANCELLED
             closure.cancelled_at = timezone.now()
             closure.save(update_fields=['status', 'cancelled_at'])
@@ -625,22 +651,110 @@ class GDPROrchestrator:
         unit via ``mutate_and_emit()``: a failing emit rolls the flag back
         and propagates (never swallowed) — remote services rely on this
         event to erase their own section, so a closure must never be
-        recorded as locally-erased without it having gone out. The caller
-        (``tasks.py``'s ``process_expired_grace_periods``) already retries
-        by re-invoking ``execute_deletion`` on the next sweep; local erasure
-        is idempotent so the retry is safe.
+        recorded as locally-erased without it having gone out.
+
+        One run at a time: the closure is claimed with a compare-and-set
+        UPDATE against the state *closure* was loaded with, and a call that
+        loses it (another run is active, or one finished since the object was
+        read) returns without doing anything. A run that fails leaves the
+        closure DELETING with its next attempt time, and
+        ``tasks.process_expired_grace_periods`` retries it; after
+        ``ERASURE_MAX_ATTEMPTS`` failures it is marked stuck and waits for
+        ``manage.py gdpr_stuck_erasures --redrive``.
         """
         if LegalHold.is_held(closure.user_id):
             raise ValueError('legal_hold')
 
         registry = data_owner_report()
+        prior_attempts = closure.erasure_attempts
+        claim = self._claim_closure(closure, registry)
+        if claim is None:
+            return
 
-        closure.status = AccountClosureRequest.STATUS_DELETING
-        if not closure.correlation_id:
-            closure.correlation_id = str(uuid_lib.uuid4())
-        closure.registry_version = registry.version
-        closure.save(update_fields=['status', 'correlation_id', 'registry_version'])
+        try:
+            self._run_claimed_erasure(closure, registry, claim, prior_attempts)
+        except _ClaimLost:
+            closure.refresh_from_db()
+            # A receipt that finalized the closure also ends the claim.
+            if closure.status == AccountClosureRequest.STATUS_DELETING:
+                logger.warning(
+                    'GDPR erasure run stopped, its claim was taken over [closure=%s]', closure.pk,
+                )
+        except Exception as e:
+            try:
+                self._record_attempt_failure(closure, claim, self._describe_failure(e, registry))
+            except _ClaimLost:
+                pass  # the original error is the one to report
+            raise
+        finally:
+            closure.refresh_from_db()
 
+    def _claim_closure(self, closure: AccountClosureRequest, registry) -> str | None:
+        """Take *closure* for one run. Returns the claim token, or None.
+
+        The attempt is counted here rather than on failure, so a run that
+        kills its process still uses one up.
+        """
+        now = timezone.now()
+        claimable = AccountClosureRequest.objects.filter(
+            pk=closure.pk,
+            status__in=[
+                AccountClosureRequest.STATUS_GRACE,
+                AccountClosureRequest.STATUS_DELETING,
+            ],
+            erasure_stuck_at__isnull=True,
+            erasure_attempts=closure.erasure_attempts,
+            erasure_next_attempt_at=closure.erasure_next_attempt_at,
+        ).filter(Q(erasure_claim='') | Q(erasure_next_attempt_at__lte=now))
+
+        if closure.erasure_attempts >= _max_erasure_attempts():
+            # The last attempt neither succeeded nor reported a failure: its
+            # process died, or the owners it re-asked stayed silent.
+            code = 'interrupted' if closure.erasure_claim else (
+                closure.erasure_last_error or 'interrupted'
+            )
+            if claimable.update(
+                erasure_stuck_at=now, erasure_claim='',
+                erasure_next_attempt_at=None, erasure_last_error=code,
+            ):
+                self._log_stuck(closure, code)
+            closure.refresh_from_db()
+            return None
+
+        claim = str(uuid_lib.uuid4())
+        if not claimable.update(
+            status=AccountClosureRequest.STATUS_DELETING,
+            correlation_id=closure.correlation_id or str(uuid_lib.uuid4()),
+            registry_version=registry.version,
+            erasure_claim=claim,
+            erasure_attempts=closure.erasure_attempts + 1,
+            erasure_next_attempt_at=now + ERASURE_CLAIM_TTL,
+        ):
+            logger.info(
+                'GDPR erasure not started: closure is stuck, running elsewhere '
+                'or changed since it was read [closure=%s]', closure.pk,
+            )
+            closure.refresh_from_db()
+            return None
+        closure.refresh_from_db()
+        return claim
+
+    def _update_claimed(self, closure: AccountClosureRequest, claim: str, **fields) -> None:
+        """Write *fields* only while this run still owns the closure."""
+        if not AccountClosureRequest.objects.filter(
+            pk=closure.pk, erasure_claim=claim,
+            status=AccountClosureRequest.STATUS_DELETING,
+        ).update(**fields):
+            raise _ClaimLost
+
+    def _renew_claim(self, closure: AccountClosureRequest, claim: str) -> None:
+        self._update_claimed(
+            closure, claim, erasure_next_attempt_at=timezone.now() + ERASURE_CLAIM_TTL,
+        )
+
+    def _run_claimed_erasure(self, closure: AccountClosureRequest, registry,
+                             claim: str, prior_attempts: int) -> None:
+        """One attempt, from wherever the previous one stopped."""
         user_id        = closure.user_id
         correlation_id = closure.correlation_id
 
@@ -648,10 +762,8 @@ class GDPROrchestrator:
         # created here, at grace end — the closure keeps owning the
         # cancellable grace, the ErasureRequest owns the receipts ledger the
         # DELETED flip is checked against, exactly as it does for an entity.
-        # execute_deletion is re-entrant by design (the grace sweep retries a
-        # closure left in DELETING), so an existing request for this closure
-        # is reused rather than duplicated — its correlation_id is unique and
-        # its parts are the receipts already collected.
+        # A retry reuses the existing request: its correlation_id is unique
+        # and its parts are the receipts already collected.
         erasure = ErasureRequest.objects.filter(correlation_id=correlation_id).first()
         if erasure is None:
             erasure = self.request_erasure(
@@ -666,18 +778,14 @@ class GDPROrchestrator:
                 grace_ends_at=closure.grace_ends_at,
             )
 
-        # Re-registration hashes must be captured BEFORE erasure destroys
-        # the identifiers.
-        self._store_reregistration_hashes(user_id)
+        if closure.identity_erased_at is None:
+            # Re-registration hashes must be captured BEFORE erasure destroys
+            # the identifiers.
+            self._store_reregistration_hashes(user_id)
 
-        failed = self._run_deletion_inprocess(user_id)
-        self._record_local_receipts(erasure, registry, failed)
-
+        failed = self._run_deletion_inprocess(closure, erasure, registry, claim)
         if failed:
-            logger.error(
-                'GDPR deletion incomplete [user=%s failed=%s] — left in DELETING for retry',
-                user_id, failed,
-            )
+            self._record_attempt_failure(closure, claim, failed)
             return
 
         # The primary user row is erased last among the local work: the
@@ -685,37 +793,188 @@ class GDPROrchestrator:
         # rows, and re-registration hashes were already taken. It is erased
         # here rather than at finalization so a remote owner's silence can
         # never leave the person on file indefinitely.
-        try:
-            lifecycle.erase_identity(user_id)
-        except Exception as e:
-            logger.error(
-                'GDPR primary identity erasure failed [user=%s]: %s — left in '
-                'DELETING for retry', user_id, e,
-            )
-            return
-        closure.identity_erased_at = timezone.now()
-        closure.save(update_fields=['identity_erased_at'])
+        if closure.identity_erased_at is None:
+            self._renew_claim(closure, claim)
+            try:
+                lifecycle.erase_identity(user_id)
+            except Exception as e:
+                logger.error(
+                    'GDPR primary identity erasure failed [closure=%s error=%s]',
+                    closure.pk, type(e).__name__,
+                )
+                self._record_attempt_failure(
+                    closure, claim, {'primary_identity': type(e).__name__},
+                )
+                return
+            self._update_claimed(closure, claim, identity_erased_at=timezone.now())
 
-        from stapel_core.comm import mutate_and_emit
+        local_completed_now = not closure.local_erasure_done
+        if local_completed_now:
+            from stapel_core.comm import mutate_and_emit
 
-        with mutate_and_emit() as emit:
-            closure.local_erasure_done = True
-            closure.save(update_fields=['local_erasure_done'])
-            # DEPRECATED, removed in 0.6.0: `gdpr.erasure.requested` already
-            # went out when the erasure was created and carries the subject
-            # pair this event cannot express. It keeps firing for one minor
-            # so a fleet mid-upgrade never has an owner listening to nothing.
-            emit(
-                'user.deleted',
-                {
-                    'user_id': str(user_id),
-                    'correlation_id': correlation_id,
-                    'trigger': closure.trigger,
-                },
-                key=str(user_id),
-            )
+            with mutate_and_emit() as emit:
+                # Without an outbox the emit runs its subscribers right here,
+                # and their receipts lock the request: take that lock before
+                # the closure row, as everywhere else.
+                self._lock_erasure(erasure.pk)
+                self._update_claimed(closure, claim, local_erasure_done=True)
+                # DEPRECATED, removed in 0.6.0: `gdpr.erasure.requested` already
+                # went out when the erasure was created and carries the subject
+                # pair this event cannot express. It keeps firing for one minor
+                # so a fleet mid-upgrade never has an owner listening to nothing.
+                emit(
+                    'user.deleted',
+                    {
+                        'user_id': str(user_id),
+                        'correlation_id': correlation_id,
+                        'trigger': closure.trigger,
+                    },
+                    key=str(user_id),
+                )
 
         self._maybe_finalize(erasure)
+        # Receipts are a new phase with a full budget of its own.
+        self._settle_waiting(
+            closure, erasure, registry, claim,
+            prior_attempts=0 if local_completed_now else prior_attempts,
+            count_timeout=not local_completed_now,
+        )
+
+    def _settle_waiting(self, closure: AccountClosureRequest, erasure: ErasureRequest,
+                        registry, claim: str, *, prior_attempts: int,
+                        count_timeout: bool) -> None:
+        """Release a run whose local work is done: finished, waiting or failed."""
+        closure.refresh_from_db()
+        if closure.status != AccountClosureRequest.STATUS_DELETING:
+            return
+        erasure.refresh_from_db()
+        silent = erasure.unanswered_owners
+        if not silent:
+            # Every owner answered and the erasure still cannot be certified.
+            self._record_attempt_failure(closure, claim, {
+                'registry' if registry.problems else 'receipts': 'NotCertifiable',
+            })
+            return
+
+        attempts, error = prior_attempts, ''
+        if erasure.state == ErasureRequest.STATE_TIMEOUT:
+            # Asking silent owners again spends the attempt taken at claim
+            # time; merely waiting for them gives it back.
+            self._reopen_timed_out(erasure.pk)
+            closure.refresh_from_db()
+            if closure.status != AccountClosureRequest.STATUS_DELETING:
+                return
+            if count_timeout:
+                attempts = closure.erasure_attempts
+            error = ','.join(f'{owner}:Timeout' for owner in silent)[:255]
+            logger.error(
+                'GDPR erasure owners silent, asked again [closure=%s owners=%s attempt=%s/%s]',
+                closure.pk, silent, attempts, _max_erasure_attempts(),
+            )
+            for owner in silent:
+                metrics.count_failure(owner)
+
+        # Look again once the last open part is overdue; a receipt that
+        # arrives earlier finalizes the closure by itself.
+        deadlines = [
+            d for d in erasure.parts.filter(state=ErasurePart.STATE_PENDING)
+            .values_list('deadline', flat=True) if d
+        ]
+        self._update_claimed(
+            closure, claim,
+            erasure_claim='',
+            erasure_attempts=attempts,
+            erasure_last_error=error,
+            erasure_next_attempt_at=max([*deadlines, timezone.now() + ERASURE_BACKOFF_BASE]),
+        )
+
+    @staticmethod
+    def _describe_failure(exc: Exception, registry) -> dict[str, str]:
+        """``{what failed: exception class}`` for an attempt that raised.
+
+        Without an outbox a subscriber that raises surfaces here as
+        ``ActionDeliveryError``, which does not say which one it was. The
+        entry is then ``dispatch(<in-process owners it can have been>)``; comm
+        logs the failing handler with its traceback.
+        """
+        from stapel_core.comm.exceptions import ActionDeliveryError
+        from stapel_core.gdpr import registered_gdpr_owners
+
+        if not isinstance(exc, ActionDeliveryError):
+            return {'orchestrator': type(exc).__name__}
+        in_process = registered_gdpr_owners()
+        names = [o.name for o in registry.owners_for(SUBJECT_ACCOUNT) if o.name in in_process]
+        kinds = '|'.join(sorted({type(e).__name__ for e in exc.errors}))
+        return {f'dispatch({"|".join(names)})' if names else 'dispatch': kinds}
+
+    def _record_attempt_failure(self, closure: AccountClosureRequest, claim: str,
+                                failed: dict[str, str]) -> None:
+        """Persist a failed attempt: back off, or stop at the cap."""
+        now = timezone.now()
+        attempts, cap = closure.erasure_attempts, _max_erasure_attempts()
+        stuck = attempts >= cap
+        code = ','.join(f'{name}:{kind}' for name, kind in failed.items())[:255]
+        self._update_claimed(
+            closure, claim,
+            erasure_claim='',
+            erasure_last_error=code,
+            erasure_next_attempt_at=None if stuck else now + _erasure_backoff(attempts),
+            erasure_stuck_at=now if stuck else None,
+        )
+        for name, kind in failed.items():
+            metrics.count_failure(name)
+            logger.error(
+                'GDPR erasure attempt failed [closure=%s provider=%s error=%s attempt=%s/%s]',
+                closure.pk, name, kind, attempts, cap,
+            )
+        if stuck:
+            self._log_stuck(closure, code)
+
+    @staticmethod
+    def _log_stuck(closure: AccountClosureRequest, code: str) -> None:
+        logger.error(
+            'GDPR erasure is STUCK after %s attempts and will not be retried until '
+            'an operator runs gdpr_stuck_erasures --redrive %s [last_error=%s]',
+            closure.erasure_attempts, closure.pk, code,
+        )
+
+    def _reset_retry_budget(self, closure_id: int) -> bool:
+        """Clear stuck/attempts for an operator re-drive. False while a run is active."""
+        return bool(AccountClosureRequest.objects.filter(
+            pk=closure_id, status=AccountClosureRequest.STATUS_DELETING,
+        ).filter(
+            Q(erasure_claim='') | Q(erasure_next_attempt_at__lte=timezone.now()),
+        ).update(
+            erasure_attempts=0, erasure_next_attempt_at=None,
+            erasure_claim='', erasure_stuck_at=None,
+        ))
+
+    def redrive_closure(self, closure_id: int) -> AccountClosureRequest:
+        """Run one unfinished account erasure now, with a fresh attempt budget.
+
+        Raises ``ValueError``: ``unknown_closure``, ``not_deleting``,
+        ``legal_hold``, or ``erasure_running`` while another run owns it. A
+        failure of the attempt itself is recorded on the returned closure.
+        """
+        closure = AccountClosureRequest.objects.filter(pk=closure_id).first()
+        if closure is None:
+            raise ValueError('unknown_closure')
+        if closure.status != AccountClosureRequest.STATUS_DELETING:
+            raise ValueError('not_deleting')
+        if LegalHold.is_held(closure.user_id):
+            raise ValueError('legal_hold')
+        if not self._reset_retry_budget(closure.pk):
+            raise ValueError('erasure_running')
+        closure.refresh_from_db()
+        try:
+            self.execute_deletion(closure)
+        except Exception as e:
+            logger.error(
+                'GDPR erasure re-drive failed [closure=%s error=%s]',
+                closure.pk, type(e).__name__,
+            )
+        closure.refresh_from_db()
+        return closure
 
     # -------------------------------------------------------------------------
     # Subject-scoped erasure
@@ -859,41 +1118,46 @@ class GDPROrchestrator:
         An unknown owner is NOT accepted as a receipt: a confirmation from a
         name nobody declared proves nothing about the owners that were.
         """
-        request = ErasureRequest.objects.filter(correlation_id=correlation_id).first()
-        if request is None:
-            logger.warning('gdpr.section.erased for unknown correlation_id=%s owner=%s',
-                           correlation_id, service)
-            return
+        # The request row is locked before the part is written: two last
+        # receipts landing together would otherwise each see the other's part
+        # still pending, and neither would finalize.
+        with transaction.atomic():
+            request = ErasureRequest.objects.select_for_update().filter(
+                correlation_id=correlation_id,
+            ).first()
+            if request is None:
+                logger.warning('gdpr.section.erased for unknown correlation_id=%s owner=%s',
+                               correlation_id, service)
+                return
 
-        updated = ErasurePart.objects.filter(
-            request=request, owner=service,
-        ).exclude(state=ErasurePart.STATE_DONE).update(
-            state=ErasurePart.STATE_DONE,
-            receipt_id=receipt_id or f'{service}:{correlation_id}',
-            receipt_at=timezone.now(),
-            counts=counts or {},
-        )
-        if not updated:
-            logger.debug('GDPR erasure part already done or unknown [correlation=%s owner=%s]',
-                         correlation_id, service)
-            return
+            updated = ErasurePart.objects.filter(
+                request=request, owner=service,
+            ).exclude(state=ErasurePart.STATE_DONE).update(
+                state=ErasurePart.STATE_DONE,
+                receipt_id=receipt_id or f'{service}:{correlation_id}',
+                receipt_at=timezone.now(),
+                counts=counts or {},
+            )
+            if not updated:
+                logger.debug('GDPR erasure part already done or unknown [correlation=%s owner=%s]',
+                             correlation_id, service)
+                return
 
-        request.refresh_from_db()
-        self._maybe_finalize(request)
+            self._maybe_finalize(request)
 
-    def _record_local_receipts(self, request: ErasureRequest, registry,
-                               failed: list[str]) -> None:
-        """Write a receipt for every local owner whose provider actually ran.
+    @staticmethod
+    def _record_local_receipt(request: ErasureRequest, registry, section: str) -> None:
+        """Write the receipt of a local owner whose provider just ran.
 
         An owner declared local but never registered has no provider to run,
-        so it gets no receipt — silence must not be mistaken for success.
+        so it never gets here — silence must not be mistaken for success.
         """
-        for owner in registry.owners_for(request.subject_type):
-            if not owner.is_local or owner.name in failed or owner.name in registry.missing:
-                continue
-            part = request.parts.filter(owner=owner.name).first()
-            if part and part.state != ErasurePart.STATE_DONE:
-                part.record_receipt()
+        owner = registry.owner(section)
+        if owner is None or not owner.is_local or not owner.claims(request.subject_type):
+            return
+        part = request.parts.filter(owner=section).first()
+        if part and part.state != ErasurePart.STATE_DONE:
+            part.record_receipt()
 
     @staticmethod
     def _still_in_flight(request, blockers: list[str], registry) -> bool:
@@ -935,15 +1199,47 @@ class GDPROrchestrator:
 
         A TIMEOUT request is still finalizable: a late receipt that completes
         the set proves the erasure as well as a punctual one does.
+
+        Decided and written under the request and closure row locks, so
+        concurrent receipts and workers produce one DELETED flip.
         """
-        if request.state not in (
-            ErasureRequest.STATE_QUEUED,
-            ErasureRequest.STATE_ERASING,
-            ErasureRequest.STATE_TIMEOUT,
-        ):
+        with transaction.atomic():
+            self._lock_erasure(request.pk)
+            request.refresh_from_db()
+            if request.closure_id is not None:
+                request.closure = AccountClosureRequest.objects.select_for_update().get(
+                    pk=request.closure_id,
+                )
+            self._finalize_locked(request)
+
+    @staticmethod
+    def _lock_erasure(request_id: int) -> None:
+        ErasureRequest.objects.select_for_update().filter(pk=request_id).first()
+
+    @staticmethod
+    def _close(closure: AccountClosureRequest, completed_at, waived: bool) -> None:
+        closure.status                  = AccountClosureRequest.STATUS_DELETED
+        closure.deleted_at              = completed_at
+        closure.completeness_waived     = waived
+        closure.erasure_claim           = ''
+        closure.erasure_next_attempt_at = None
+        closure.erasure_last_error      = ''
+        closure.erasure_stuck_at        = None
+        closure.save(update_fields=[
+            'status', 'deleted_at', 'completeness_waived', 'erasure_claim',
+            'erasure_next_attempt_at', 'erasure_last_error', 'erasure_stuck_at',
+        ])
+        logger.info(
+            'GDPR account deletion completed [user=%s correlation=%s registry=%s waived=%s]',
+            closure.user_id, closure.correlation_id, closure.registry_version, waived,
+        )
+
+    def _finalize_locked(self, request: ErasureRequest) -> None:
+        closure = request.closure
+        already_certified = request.state == ErasureRequest.STATE_DELETED
+        if already_certified and closure is None:
             return
 
-        closure = request.closure
         if closure is not None:
             if closure.status != AccountClosureRequest.STATUS_DELETING:
                 return
@@ -958,6 +1254,10 @@ class GDPROrchestrator:
                     'GDPR closure has no erased primary identity, staying DELETING '
                     '[user=%s correlation=%s]', closure.user_id, closure.correlation_id,
                 )
+                return
+            if already_certified:
+                # Certified by a run that stopped before closing the account.
+                self._close(closure, request.completed_at, request.completeness_waived)
                 return
 
         registry = data_owner_report()
@@ -1037,14 +1337,7 @@ class GDPROrchestrator:
         record_subprocessor_obligations(request)
 
         if closure is not None:
-            closure.status              = AccountClosureRequest.STATUS_DELETED
-            closure.deleted_at          = completed_at
-            closure.completeness_waived = waived
-            closure.save(update_fields=['status', 'deleted_at', 'completeness_waived'])
-            logger.info(
-                'GDPR account deletion completed [user=%s correlation=%s registry=%s waived=%s]',
-                closure.user_id, closure.correlation_id, closure.registry_version, waived,
-            )
+            self._close(closure, completed_at, waived)
         else:
             logger.info(
                 'GDPR erasure completed [subject=%s:%s correlation=%s registry=%s waived=%s]',
@@ -1089,22 +1382,56 @@ class GDPROrchestrator:
             logger.error('Failed to publish GDPR delete event: %s', e)
             raise
 
-    def _run_deletion_inprocess(self, user_id: UserId) -> list[str]:
-        """Run local providers; return the sections that failed."""
-        failed: list[str] = []
+    @staticmethod
+    def _providers_to_run(closure: AccountClosureRequest, erasure: ErasureRequest,
+                          registry) -> list:
+        """Local providers this attempt still has to run.
+
+        A provider that already ran to the end has a local receipt and is not
+        run again. One without (it failed, the run died, or its owner is
+        confirmed over comm or not declared) is repeated, which the provider
+        contract requires to be safe. Once the local phase is over, only a
+        local owner whose part is still open is run: its provider was
+        registered after the fact.
+        """
+        parts = {part.owner: part for part in erasure.parts.all()}
+        due = []
         for provider in gdpr_registry.providers:
+            part = parts.get(provider.section)
+            if part is not None and part.state == ErasurePart.STATE_DONE \
+                    and part.receipt_id.startswith(LOCAL_RECEIPT_PREFIX):
+                continue
+            if closure.local_erasure_done and closure.identity_erased_at:
+                owner = registry.owner(provider.section)
+                if part is None or not part.unanswered or owner is None or not owner.is_local:
+                    continue
+            due.append(provider)
+        return due
+
+    def _run_deletion_inprocess(self, closure: AccountClosureRequest, erasure: ErasureRequest,
+                                registry, claim: str) -> dict[str, str]:
+        """Run the outstanding local providers; return ``{section: exception class}``.
+
+        Exception messages are not logged: a provider's error text can quote
+        the row it was erasing.
+        """
+        failed: dict[str, str] = {}
+        providers = self._providers_to_run(closure, erasure, registry)
+        for provider in providers:
+            self._renew_claim(closure, claim)
             try:
-                provider.anonymize(user_id)
+                provider.anonymize(closure.user_id)
             except Exception as e:
-                logger.error('GDPR anonymize failed [%s / %s]: %s', user_id, provider.section, e)
-                failed.append(provider.section)
-        for provider in gdpr_registry.providers:
+                failed[provider.section] = type(e).__name__
+        for provider in providers:
+            self._renew_claim(closure, claim)
             try:
-                provider.delete(user_id)
+                provider.delete(closure.user_id)
             except Exception as e:
-                logger.error('GDPR delete failed [%s / %s]: %s', user_id, provider.section, e)
-                if provider.section not in failed:
-                    failed.append(provider.section)
+                failed.setdefault(provider.section, type(e).__name__)
+                continue
+            if provider.section not in failed:
+                self._record_local_receipt(erasure, registry, provider.section)
         return failed
 
     def sweep_deletion_deadlines(self) -> int:
@@ -1191,6 +1518,23 @@ class GDPROrchestrator:
         there first, or a late receipt finalized it): that is what makes the
         command idempotent.
         """
+        reopened = self._reopen_timed_out(request_id)
+        if reopened is None:
+            return None
+        request, plan = reopened
+        closure = request.closure
+        if closure is not None:
+            self._reset_retry_budget(closure.pk)
+        request.refresh_from_db()
+        if plan.local_retry:
+            closure.refresh_from_db()
+            self.execute_deletion(closure)
+        else:
+            self._maybe_finalize(request)
+        return plan
+
+    def _reopen_timed_out(self, request_id: int) -> 'tuple[ErasureRequest, RedrivePlan] | None':
+        """The write half of a re-drive: reset the silent parts and ask again."""
         from stapel_core.comm import mutate_and_emit
 
         registry = data_owner_report()
@@ -1250,13 +1594,7 @@ class GDPROrchestrator:
             'GDPR erasure re-driven [request=%s correlation=%s owners=%s]',
             request.pk, request.correlation_id, plan.unanswered,
         )
-        request.refresh_from_db()
-        if plan.local_retry:
-            closure.refresh_from_db()
-            self.execute_deletion(closure)
-        else:
-            self._maybe_finalize(request)
-        return plan
+        return request, plan
 
     # -------------------------------------------------------------------------
     # Owner liveness

@@ -198,6 +198,19 @@ class AccountClosureRequest(models.Model):
     # deleted). Unset means the person is still on file whatever the
     # providers reported, so DELETED is refused.
     identity_erased_at = models.DateTimeField(null=True, blank=True)
+    # Retry state of the erasure itself (status DELETING). Failures counted
+    # in the current phase: local work first, then the remote receipts.
+    erasure_attempts = models.PositiveIntegerField(default=0, db_default=0)
+    # When the worker may take this closure next. While a run is in progress
+    # this is the expiry of its claim. Null means due now.
+    erasure_next_attempt_at = models.DateTimeField(null=True, blank=True)
+    # Token of the run in progress; empty when nobody is working on it.
+    erasure_claim = models.CharField(max_length=36, blank=True, default='', db_default='')
+    # What failed last: "<provider>:<exception class>", never a message.
+    erasure_last_error = models.CharField(max_length=255, blank=True, default='', db_default='')
+    # Set when ERASURE_MAX_ATTEMPTS ran out. The status stays DELETING: the
+    # account is neither open nor erased, and an operator has to re-drive it.
+    erasure_stuck_at = models.DateTimeField(null=True, blank=True)
     initiated_at  = models.DateTimeField(auto_now_add=True)
     grace_ends_at = models.DateTimeField()    # +30 days
     deleted_at    = models.DateTimeField(null=True, blank=True)
@@ -210,6 +223,11 @@ class AccountClosureRequest(models.Model):
         if not self.pk and not self.grace_ends_at:
             self.grace_ends_at = timezone.now() + timedelta(days=30)
         super().save(*args, **kwargs)
+
+    @property
+    def is_erasure_stuck(self) -> bool:
+        """True when the worker gave up and waits for an operator."""
+        return self.status == self.STATUS_DELETING and self.erasure_stuck_at is not None
 
     @property
     def erasure(self):

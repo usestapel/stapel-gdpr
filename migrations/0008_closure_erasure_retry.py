@@ -1,0 +1,45 @@
+"""``AccountClosureRequest.erasure_*`` — persisted retry state of an erasure.
+
+Purely additive (expand-only): five columns, no backfill. The NOT NULL ones
+carry a database default, so a pod on the previous release that inserts a
+row without them still succeeds. Rows already in ``deleting`` get zero
+attempts and no next-attempt time, which is what "due now" looks like: the
+worker picks them up on its first run after the upgrade.
+"""
+
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+
+    dependencies = [
+        ('gdpr', '0007_export_cleanup_pending'),
+    ]
+
+    operations = [
+        migrations.AddField(
+            model_name='accountclosurerequest',
+            name='erasure_attempts',
+            field=models.PositiveIntegerField(db_default=0, default=0),
+        ),
+        migrations.AddField(
+            model_name='accountclosurerequest',
+            name='erasure_next_attempt_at',
+            field=models.DateTimeField(blank=True, null=True),
+        ),
+        migrations.AddField(
+            model_name='accountclosurerequest',
+            name='erasure_claim',
+            field=models.CharField(blank=True, db_default='', default='', max_length=36),
+        ),
+        migrations.AddField(
+            model_name='accountclosurerequest',
+            name='erasure_last_error',
+            field=models.CharField(blank=True, db_default='', default='', max_length=255),
+        ),
+        migrations.AddField(
+            model_name='accountclosurerequest',
+            name='erasure_stuck_at',
+            field=models.DateTimeField(blank=True, null=True),
+        ),
+    ]

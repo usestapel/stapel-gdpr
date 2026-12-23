@@ -19,6 +19,7 @@ Stapel ground rules apply: modules never import each other; all cross-module com
 | DSAR intake (Art. 12) | `POST/GET dsar`, `PATCH dsar/{id}`, `dsar.create_dsar`, `sweep_dsar_deadlines`, `gdpr.W008` | Authenticated and anonymous-with-captcha intake, automated acknowledgement inside the request (`ack_sent_at` is proof, not an assumption), both statutory clocks, and a wiring step handing erasure to `initiate_closure` and access/portability to `request_export` |
 | Subprocessor ledger | `STAPEL_GDPR["SUBPROCESSORS"]`, `SubprocessorObligation`, `subprocessors.record_subprocessor_obligations`, `ErasureRequest.fully_erased_by` | One row per processor per erasure with the date its contractual window closes, so "erased from our systems on X; from every processor by Y" is two queryable dates |
 | Timed-out erasure re-drive | `manage.py gdpr_redrive_timeouts [--dry-run] [--subject-type T] [--limit N]`, `GDPROrchestrator.redrive_timed_out` | Resets unanswered parts of TIMEOUT requests, re-emits `gdpr.erasure.requested` under the same correlation id, finalizes on the last receipt. Idempotent: only rows still in TIMEOUT, under a row lock. A late receipt that completes a TIMEOUT request also finalizes it |
+| Unfinished account erasure | `process_expired_grace_periods`, `manage.py gdpr_stuck_erasures [--pending \| --redrive CLOSURE_ID]`, `GDPROrchestrator.redrive_closure`, `metrics.py` | A closure left in `deleting` is retried with backoff up to `ERASURE_MAX_ATTEMPTS`, then marked stuck (`erasure_stuck_at`, status unchanged) until an operator re-drives it — see [Unfinished erasures](#unfinished-erasures) |
 | Backup restore re-queue | `manage.py gdpr_requeue_after_restore --restored-from <iso>` | The one operation that silently undoes a completed erasure. Idempotent by construction: the clone FKs its source and `(origin, source_request)` is unique |
 | Legal hold (Art. 17(3)) | `LegalHold` model, `LegalHold.is_held(user_id)`; Django admin | Blocks `initiate_closure` and `execute_deletion`; held users skipped by grace-period worker and retention cleanup |
 | Re-registration detection | `is_reregistration`, `store_hashes`, `compute_hash` (`reregistration.py`), `ReRegistrationHash` model | One purpose-bound keyed HMAC-SHA256 of normalized email/phone, 24-month retention (`RETENTION = 730 days`); hashes captured automatically before erasure. Rows written around `store_hashes` are `scheme='unverified'`, never match, and are reported by `gdpr.E004` |
@@ -47,6 +48,7 @@ Public API (`stapel_gdpr.__all__`, lazily imported): `LegalHold`, `gdpr_orchestr
 | `DSAR_STAFF_EMAILS` | `[]` | Where `gdpr.dsar.opened` goes. Empty means nobody is told a request arrived, which is how a 30-day statutory clock is missed |
 | `DATA_OWNERS_VERSION` | `""` | Stamped onto each closure (`registry_version`) so an audit can tell which inventory certified it. Bump whenever `DATA_OWNERS` changes |
 | `OWNER_TIMEOUT_HOURS` | `24` | Default per-owner receipt deadline; `sweep_deletion_deadlines` flips overdue parts to `timeout`, which keeps blocking `deleted` and emits `gdpr.erasure.timeout` |
+| `ERASURE_MAX_ATTEMPTS` | `10` | Failed attempts an account erasure gets before the worker marks it stuck, counted separately for the local work and for silent remote owners. Spaced 15 min doubling to 24 h: ten local failures take about 3.5 days |
 | `SESSION_REVOKER` | `""` (auto-detect) | Dotted path to `revoke(user) -> None`. Unset: stapel-auth's `SessionService.revoke_all`, then a `user.sessions_revoked` subscriber, then a broker transport; with none of those, closure raises `SessionRevocationUnavailable` (HTTP 503) |
 | `PRIMARY_IDENTITY_ERASURE` | `"anonymize"` | What happens to the `users.User` row itself: `anonymize` (scrub in place, keep the pk), `delete`, or a dotted path to `erase(user) -> None`. The result is verified — a strategy that leaves email/phone/username intact raises and the closure stays `deleting` |
 | `DOWNLOAD_TTL_HOURS` | `24` | Lifetime of the single-use export download token; the archive is deleted on consume or expiry |
@@ -98,7 +100,7 @@ accepted and means `["account"]` for every entry — nothing breaks on the bump.
 
 Three ways to participate, all fork-free:
 
-1. **In-process provider (monolith).** Implement `stapel_core.gdpr.GDPRProvider` in your app (`section`, `export(user_id)`, `delete(user_id)`, `anonymize(user_id)`; override `export_to_staging` for binary files) and list its dotted path in `GDPR_PROVIDERS`. The orchestrator runs `anonymize()` then `delete()` for every registered provider during an account erasure, and `export_to_staging()` during exports. An erasure is only marked complete if every provider succeeded — a raised exception keeps it in `erasing` for retry. Declare the provider's `section` in `DATA_OWNERS` too: a registered provider the inventory does not list is a stale inventory (`gdpr.E002`) and blocks completeness. In-process providers are account-scoped by construction; an owner that also holds entity data participates through (2).
+1. **In-process provider (monolith).** Implement `stapel_core.gdpr.GDPRProvider` in your app (`section`, `export(user_id)`, `delete(user_id)`, `anonymize(user_id)`; override `export_to_staging` for binary files) and list its dotted path in `GDPR_PROVIDERS`. The orchestrator runs `anonymize()` then `delete()` for every registered provider during an account erasure, and `export_to_staging()` during exports. An erasure is only marked complete if every provider succeeded — a raised exception keeps it in `erasing` and the worker retries it. **`anonymize()` and `delete()` must be idempotent**: a provider that finished has a receipt and is skipped, one that did not is run again from `anonymize()`. Declare the provider's `section` in `DATA_OWNERS` too: a registered provider the inventory does not list is a stale inventory (`gdpr.E002`) and blocks completeness. In-process providers are account-scoped by construction; an owner that also holds entity data participates through (2).
 2. **Comm subscriber + confirmation (any transport).** Subscribe `@on_action("gdpr.erasure.requested")` in your module, erase the slice named by `subject_type`/`subject_key` (plus `workspace_id` where you partition by it), then `emit("gdpr.section.erased", {"correlation_id", "owner", "subject_type", "subject_key", "receipt_id", "counts"})` echoing the `correlation_id` you received. `receipt_id` is your own durable proof (job id, tombstone id) and is stored on the part; `counts` is what you actually removed. **Answer `gdpr.owner.probe` with `gdpr.owner.alive {owner, subject_types}` from the same subscriber** — that is what makes "alive" evidence the erasure path is consumed rather than that a container is running, and it is what `gdpr.W006` and `GET /owners/health` read. Handlers must be idempotent — delivery is at-least-once. (`user.deleted` still fires for account erasures until 0.6.0; new subscribers should use `gdpr.erasure.requested`.)
 3. **Remote service (microservices).** Subclass `stapel_core.gdpr.GDPRServiceConsumerCommand` (set `gdpr_service_name`, implement `get_gdpr_provider()`); it consumes `gdpr.export.requested` / `gdpr.delete.requested`, uploads exports to object storage, and publishes `gdpr.export.completed` / `gdpr.delete.completed`. List the service in `GDPR_COLLECTING_SERVICES`. Export parts can alternatively be reported over HTTP: `POST internal/export/<request_id>/part-ready` (service auth required).
 
@@ -111,7 +113,9 @@ staff-only and a broken authorizer refuses: only the host knows whether this
 user owns that recording, and an ownership check that fails open is worse than
 none.
 
-**After an owner outage**, erasures the deadline sweep moved to TIMEOUT stay
+**After an owner outage**, the worker asks the silent owners of an account
+erasure again by itself (see [Unfinished erasures](#unfinished-erasures)).
+Entity erasures the deadline sweep moved to TIMEOUT stay
 there until `manage.py gdpr_redrive_timeouts` asks their silent owners again
 (`--dry-run` prints counts only). Receipts already collected are kept; a run
 on a request that has left TIMEOUT does nothing.
@@ -304,6 +308,54 @@ the token is the only way back — which is what it is for. This module does not
 re-enable login during grace: that is the host's authentication policy, not the
 erasure module's.
 
+## Unfinished erasures
+
+A closure enters `deleting` when its grace ends and leaves it only for
+`deleted`. `process_expired_grace_periods` (hourly) runs every `deleting`
+closure whose `erasure_next_attempt_at` is null or past, from where the last
+attempt stopped:
+
+| Where it stopped | What the next attempt does | Counts towards the cap |
+|---|---|---|
+| A local provider, the identity erasure or an event delivery raised | Runs the providers without a local receipt, then the rest of the local work | yes |
+| Awaiting remote receipts inside their deadline | Nothing; looks again after the last deadline | no |
+| Remote owners timed out | Asks the silent ones again, same correlation id | yes, in a budget of its own |
+| Every owner answered, inventory unsound (`gdpr.E001/E002`) | Tries to certify again | yes |
+
+After `ERASURE_MAX_ATTEMPTS` the closure is stuck: `erasure_stuck_at` is set,
+the status stays `deleting`, the account stays closed, and only
+`manage.py gdpr_stuck_erasures --redrive <closure id>` (or
+`gdpr_redrive_timeouts`) runs it again. A receipt that completes the set still
+finalizes it. An active legal hold pauses retries without spending attempts.
+`erasure_last_error` holds `<provider>:<exception class>`, never a message;
+`dispatch(<owners>)` means a subscriber raised while an event was delivered
+in-process, and names the owners it can have been.
+
+`gdpr_stuck_erasures` exit codes: `0` nothing stuck / re-drive completed or
+awaiting receipts; `1` re-drive refused (`unknown_closure`, `not_deleting`,
+`legal_hold`, `erasure_running`); `2` bad command line; `3` stuck erasures
+exist / the re-driven attempt failed again.
+
+Metrics, through `stapel_core.observability.metrics` (the deployment's
+`METRIC_NAMESPACE` prefixes them):
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `gdpr_closure_erasures{state}` | gauge | Closures in `deleting`: `pending` or `stuck`. Alert on `stuck > 0` |
+| `gdpr_closure_erasure_oldest_age_seconds{state}` | gauge | Time since the oldest one's grace ended |
+| `gdpr_closure_erasure_failures_total{provider}` | counter | Failed attempts, by what failed |
+
+**Concurrency.** A run claims the closure with one conditional UPDATE
+(`erasure_claim`, matched against the attempt state it read) and holds no row
+lock while providers run. The claim lasts an hour and is renewed before every
+provider call; a single provider call longer than that can overlap with a
+second run. A run that finds its claim gone stops.
+
+**Lock order** inside one transaction: `ErasureRequest` → `ErasurePart` →
+`AccountClosureRequest` → the user row. `mark_section_erased`,
+`_maybe_finalize`, the re-drive and the `local_erasure_done` flip all take the
+request row first.
+
 ## Cancellation
 
 `cancel_closure()` reactivates the local user (`is_active=True`), flips the closure row to `cancelled` and emits `user.deletion_cancelled` — mutation and emit in ONE `mutate_and_emit()` unit, so a failing emit rolls the cancellation back rather than leaving a reactivated account nobody downstream was told about. Consumers that took a reversible action on `user.deletion_initiated` (stapel-notifications deactivating contacts, a service hiding content) subscribe to this to lift it. Before 0.6.0 the cancellation emitted nothing and those consumers recovered only on their next sync with the source of truth.
@@ -323,6 +375,6 @@ erasure module's.
 
 **Upstream contribution (change stapel-gdpr itself):**
 - New emitted events (e.g. `user.deletion_cancelled`, an actual `user.export_ready` action) or payload/schema changes.
-- Making hardcoded policy constants configurable: 30-day grace period (`models.py`), 30-day export cooldown and 24 h export deadline (`orchestrator.py`), 24-month hash retention (`reregistration.py`), 12-month/60-day/14-day inactivity thresholds and the archive-deletion retry backoff (`CLEANUP_BACKOFF_BASE`/`CAP`, `tasks.py`), the DSAR acknowledgement/resolution windows (`DsarRequest.ACK_BUSINESS_DAYS` / `RESOLVE_DAYS`) and the one-day slack `gdpr_requeue_after_restore` applies to a backup timestamp.
+- Making hardcoded policy constants configurable: 30-day grace period (`models.py`), 30-day export cooldown and 24 h export deadline (`orchestrator.py`), 24-month hash retention (`reregistration.py`), 12-month/60-day/14-day inactivity thresholds, the archive-deletion retry backoff (`CLEANUP_BACKOFF_BASE`/`CAP`, `tasks.py`), the erasure retry backoff and claim lifetime (`ERASURE_BACKOFF_BASE`/`CAP`, `ERASURE_CLAIM_TTL`, `orchestrator.py`), the DSAR acknowledgement/resolution windows (`DsarRequest.ACK_BUSINESS_DAYS` / `RESOLVE_DAYS`) and the one-day slack `gdpr_requeue_after_restore` applies to a backup timestamp.
 - New orchestrator states, model fields, or migrations; new settings keys; new `import_strings` seams; Django signals.
 - If the customization requires monkey-patching, editing this package's code, or touching its models' state machine — it is upstream, not app-layer.

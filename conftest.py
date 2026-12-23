@@ -5,7 +5,7 @@ import uuid
 def pytest_configure(config):
     from django.conf import settings
 
-    from stapel_core.testing import BASE_REST_FRAMEWORK
+    from stapel_core.testing import BASE_REST_FRAMEWORK, test_database
 
     if not settings.configured:
         settings.configure(
@@ -24,12 +24,8 @@ def pytest_configure(config):
                 "stapel_gdpr",
             ],
             AUTH_USER_MODEL="users.User",
-            DATABASES={
-                "default": {
-                    "ENGINE": "django.db.backends.sqlite3",
-                    "NAME": ":memory:",
-                }
-            },
+            # SQLite in memory, or the server STAPEL_TEST_DATABASE_URL names.
+            DATABASES={"default": test_database()},
             DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
             USE_TZ=True,
             APPEND_SLASH=False,
@@ -58,6 +54,10 @@ def pytest_configure(config):
             STAPEL_GDPR={"SESSION_REVOKER": "tests.support.record_revocation"},
             # Skip migrations — create tables directly from models
             MIGRATION_MODULES={
+                # users has foreign keys into these two: on a server the tables
+                # must be created in the same pass.
+                "contenttypes": None,
+                "auth": None,
                 "users": None,
                 "gdpr": None,
             },

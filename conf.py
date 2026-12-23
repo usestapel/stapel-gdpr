@@ -53,6 +53,11 @@ Configure in Django settings::
         # Grace given to an owner before its erasure part is marked timed
         # out (a timed-out part blocks DELETED just like a failed one).
         "OWNER_TIMEOUT_HOURS": 24,
+        # Failed attempts an account erasure gets before the worker stops and
+        # marks it stuck (`gdpr_stuck_erasures` lists and re-drives those).
+        # Spaced 15 min doubling to 24 h: ten failures take about 3.5 days.
+        # Counted separately for the local work and for the remote receipts.
+        "ERASURE_MAX_ATTEMPTS": 10,
         # How long an owner may stay silent after `probe_data_owners` before
         # gdpr.W006 reports it at boot. Silence is a finding, not a log line:
         # an owner that never answers is an owner whose erasures will time
@@ -171,6 +176,7 @@ gdpr_settings = AppSettings(
         ],
         "ERASURE_SLA_DAYS": 30,
         "OWNER_TIMEOUT_HOURS": 24,
+        "ERASURE_MAX_ATTEMPTS": 10,
         "OWNER_ALIVE_MAX_AGE_HOURS": 48,
         "ERASURE_AUTHORIZER": "",
         "SUBPROCESSORS": [],

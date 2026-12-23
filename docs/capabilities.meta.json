@@ -46,7 +46,7 @@
     },
     "process_expired_grace_periods": {
       "kind": "gate_function",
-      "intent": "The Celery task that actually calls GDPROrchestrator.execute_deletion() for every account whose 30-day grace period elapsed, skipping users under an active LegalHold. This is the ONLY path that turns a scheduled closure into a real erasure — a deployment that forgot to register get_gdpr_beat_schedule() has working closure/cancel endpoints and never deletes a single account, with nothing anywhere saying so."
+      "intent": "The Celery task that actually calls GDPROrchestrator.execute_deletion() for every account whose 30-day grace period elapsed, skipping users under an active LegalHold, and retries unfinished erasures up to ERASURE_MAX_ATTEMPTS (then: manage.py gdpr_stuck_erasures). The ONLY path from a scheduled closure to a real erasure: without get_gdpr_beat_schedule() the endpoints work and no account is ever deleted."
     },
     "sweep_pending_exports": {
       "kind": "gate_function",
