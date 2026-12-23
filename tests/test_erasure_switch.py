@@ -8,7 +8,7 @@ import pytest
 from django.core.management import CommandError, call_command
 from django.utils import timezone
 
-from stapel_gdpr import checks, orchestrator
+from stapel_gdpr import checks, lifecycle, orchestrator
 from stapel_gdpr.models import AccountClosureRequest, ErasurePart, ErasureRequest, LegalHold
 from stapel_gdpr.orchestrator import gdpr_orchestrator
 from stapel_gdpr.tasks import process_expired_grace_periods, sweep_deletion_deadlines
@@ -27,6 +27,8 @@ from tests.test_erasure_retry import (  # noqa: F401 - fixtures
     providers,
 )
 
+from tests.test_erasure_stuck_signal import STUCK
+
 GRACE = AccountClosureRequest.STATUS_GRACE
 
 
@@ -34,7 +36,8 @@ GRACE = AccountClosureRequest.STATUS_GRACE
 def switch(settings, monkeypatch):
     def _switch(on):
         monkeypatch.setattr(orchestrator, "_disabled_logged_at", None)
-        settings.STAPEL_GDPR = {**settings.STAPEL_GDPR, "ERASURE_PROCESSING_ENABLED": on}
+        monkeypatch.setattr(orchestrator, "_unrecognised_logged", set())
+        settings.STAPEL_GDPR = {**settings.STAPEL_GDPR, "ACCOUNT_CLOSURE_PROCESSING_ENABLED": on}
     return _switch
 
 
@@ -56,11 +59,11 @@ class TestSwitch:
         assert SEEN == []
         assert not ErasureRequest.objects.exists()
         assert caplog.text.count("GDPR erasure run skipped") == 1
-        assert gauges["gdpr_closure_erasure_processing_enabled", ()] == 0
+        assert gauges["gdpr_account_closure_processing_enabled", ()] == 0
 
         switch(True)
         assert _run_worker(closure).status == DELETED
-        assert gauges["gdpr_closure_erasure_processing_enabled", ()] == 1
+        assert gauges["gdpr_account_closure_processing_enabled", ()] == 1
 
     def test_off_a_due_retry_waits_and_a_re_drive_is_refused(self, user, providers, switch):
         providers[1].failures = 1
@@ -68,13 +71,13 @@ class TestSwitch:
         switch(False)
         _run_worker(closure)
         assert (closure.status, closure.erasure_attempts) == (DELETING, 1)
-        with pytest.raises(CommandError, match="erasure_disabled"):
+        with pytest.raises(CommandError, match="closure_processing_disabled"):
             _command("--redrive", str(closure.pk))
-        with pytest.raises(CommandError, match="erasure_disabled"):
+        with pytest.raises(CommandError, match="closure_processing_disabled"):
             call_command("gdpr_redrive_timeouts", stdout=StringIO())
-        with pytest.raises(ValueError, match="erasure_disabled"):
+        with pytest.raises(ValueError, match="closure_processing_disabled"):
             gdpr_orchestrator.redrive_timed_out(1)
-        assert "erasure processing: disabled" in _command("--pending")[1]
+        assert "account closure processing: disabled" in _command("--pending")[1]
 
         switch(True)
         assert _run_worker(closure).status == DELETED
@@ -122,20 +125,52 @@ class TestSwitch:
         assert _run_worker(closure).status == AccountClosureRequest.STATUS_CANCELLED
 
     def test_the_check_reports_it(self, settings, switch):
-        assert checks.check_erasure_processing_enabled() == []
+        assert checks.check_closure_processing_enabled() == []
         switch(False)
-        assert [c.id for c in checks.check_erasure_processing_enabled()] == ["gdpr.W017"]
+        assert [c.id for c in checks.check_closure_processing_enabled()] == ["gdpr.W017"]
 
-    def test_the_environment_can_set_it(self, settings, monkeypatch):
-        settings.STAPEL_GDPR = gdpr_conf()
-        monkeypatch.setenv("ERASURE_PROCESSING_ENABLED", "false")
+    @pytest.fixture(params=["env", "settings"])
+    def set_raw(self, request, settings, monkeypatch, switch):
         from stapel_gdpr.conf import gdpr_settings
 
-        gdpr_settings.reload()
-        assert orchestrator.erasure_processing_enabled() is False
+        def _set(raw):
+            if request.param == "settings":
+                switch(raw)
+            else:
+                switch(True)
+                settings.STAPEL_GDPR = gdpr_conf()
+                monkeypatch.setenv("ACCOUNT_CLOSURE_PROCESSING_ENABLED", raw)
+            gdpr_settings.reload()
+
+        yield _set
         monkeypatch.undo()
         gdpr_settings.reload()
-        assert orchestrator.erasure_processing_enabled() is True
+
+    @pytest.mark.parametrize("raw, enabled", [
+        *[(w, True) for w in ("1", "true", "yes", "on", "True", " ON ")],
+        *[(w, False) for w in ("0", "false", "no", "off", "False", " OFF ")],
+    ])
+    def test_words(self, set_raw, raw, enabled, caplog):
+        set_raw(raw)
+        assert orchestrator.closure_processing_enabled() is enabled
+        ids = [c.id for c in checks.check_closure_processing_enabled()]
+        assert ids == ([] if enabled else ["gdpr.W017"])
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("raw", ["flase", "", "  ", "2"])
+    def test_anything_else_is_off_and_said_once(self, set_raw, raw, caplog):
+        set_raw(raw)
+        assert orchestrator.closure_processing_enabled() is False
+        assert orchestrator.closure_processing_enabled() is False
+        assert [c.id for c in checks.check_closure_processing_enabled()] == ["gdpr.E019"]
+        (record,) = caplog.records
+        assert record.levelno == logging.ERROR
+        assert "is not a boolean" in record.getMessage()
+
+    def test_unset_is_on(self, settings, monkeypatch):
+        settings.STAPEL_GDPR = gdpr_conf()
+        monkeypatch.delenv("ACCOUNT_CLOSURE_PROCESSING_ENABLED", raising=False)
+        assert orchestrator.closure_processing_enabled() is True
 
 
 @pytest.mark.django_db
@@ -187,6 +222,76 @@ class TestActiveUser:
         user.refresh_from_db()
         assert user.is_active is False
         assert _run_worker(reopened).status == DELETED
+
+    @pytest.fixture
+    def restored_in_grace(self, user, providers):
+        closure = _due_closure(user)
+        lifecycle.set_active(user.pk, True)
+        return closure
+
+    def test_restored_in_grace_it_is_not_erased(
+        self, user, providers, restored_in_grace, gauges,
+    ):
+        closure = restored_in_grace
+        STUCK.clear()
+        for _ in range(3):
+            process_expired_grace_periods()
+        closure.refresh_from_db()
+        assert (closure.status, closure.is_erasure_stuck) == (GRACE, True)
+        assert closure.erasure_last_error == "UserActiveDuringErasure"
+        assert [p["closure_id"] for p in STUCK] == [closure.pk]
+        assert [p.anonymized for p in providers] == [0, 0]
+        assert not ErasureRequest.objects.exists()
+        assert gauges["gdpr_closure_erasures", ("stuck",)] == 1
+        code, out = _command()
+        assert code == 3
+        assert "state=stuck" in out and "status=grace user=active" in out
+
+        gdpr_orchestrator.cancel_closure(user.pk)
+        closure.refresh_from_db()
+        assert closure.status == AccountClosureRequest.STATUS_CANCELLED
+        assert (closure.erasure_stuck_at, closure.erasure_last_error) == (None, "")
+        assert _command()[0] == 0
+
+    def test_restored_in_grace_only_the_flag_erases_it(
+        self, user, providers, restored_in_grace,
+    ):
+        closure = restored_in_grace
+        process_expired_grace_periods()
+        with pytest.raises(CommandError, match="user_active"):
+            _command("--redrive", str(closure.pk))
+        # Being closed again does not take the decision either.
+        lifecycle.set_active(user.pk, False)
+        process_expired_grace_periods()
+        with pytest.raises(CommandError, match="user_active"):
+            _command("--redrive", str(closure.pk))
+        closure.refresh_from_db()
+        assert (closure.status, closure.is_erasure_stuck) == (GRACE, True)
+
+        lifecycle.set_active(user.pk, True)
+        assert _command("--redrive", str(closure.pk), "--erase-active-user")[0] == 0
+        closure.refresh_from_db()
+        assert closure.status == DELETED
+
+    def test_a_direct_call_does_not_erase_it_either(self, user, providers, restored_in_grace):
+        gdpr_orchestrator.execute_deletion(restored_in_grace)
+        assert (restored_in_grace.status, restored_in_grace.is_erasure_stuck) == (GRACE, True)
+
+    def test_restored_between_the_check_and_the_claim(
+        self, user, providers, monkeypatch,
+    ):
+        closure = _due_closure(user)
+        claim = gdpr_orchestrator._claim_closure
+
+        def restored_first(row, registry):
+            lifecycle.set_active(user.pk, True)
+            return claim(row, registry)
+
+        monkeypatch.setattr(gdpr_orchestrator, "_claim_closure", restored_first)
+        process_expired_grace_periods()
+        closure.refresh_from_db()
+        assert closure.erasure_last_error == "UserActiveDuringErasure"
+        assert [p.anonymized for p in providers] == [0, 0]
 
     def test_the_flag_alone_is_refused(self, db):
         with pytest.raises(CommandError, match="needs --redrive"):

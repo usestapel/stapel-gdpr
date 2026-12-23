@@ -208,8 +208,8 @@ class AccountClosureRequest(models.Model):
     erasure_claim = models.CharField(max_length=36, blank=True, default='', db_default='')
     # What failed last: "<provider>:<exception class>", never a message.
     erasure_last_error = models.CharField(max_length=255, blank=True, default='', db_default='')
-    # Set when ERASURE_MAX_ATTEMPTS ran out. The status stays DELETING: the
-    # account is neither open nor erased, and an operator has to re-drive it.
+    # Set when ERASURE_MAX_ATTEMPTS ran out or an automatic erasure would be
+    # wrong. The status stays as it is and an operator has to decide.
     erasure_stuck_at = models.DateTimeField(null=True, blank=True)
     initiated_at  = models.DateTimeField(auto_now_add=True)
     grace_ends_at = models.DateTimeField()    # +30 days
@@ -226,8 +226,21 @@ class AccountClosureRequest(models.Model):
 
     @property
     def is_erasure_stuck(self) -> bool:
-        """True when the worker gave up and waits for an operator."""
-        return self.status == self.STATUS_DELETING and self.erasure_stuck_at is not None
+        """True when the worker gave up and waits for an operator.
+
+        In ``grace`` when the account was reactivated before its erasure began.
+        """
+        return self.erasure_stuck_at is not None and self.status in (
+            self.STATUS_GRACE, self.STATUS_DELETING,
+        )
+
+    @classmethod
+    def unfinished_erasures(cls):
+        """Closures being erased, and those stopped in ``grace`` as stuck."""
+        return cls.objects.filter(
+            models.Q(status=cls.STATUS_DELETING)
+            | models.Q(status=cls.STATUS_GRACE, erasure_stuck_at__isnull=False),
+        )
 
     @property
     def erasure(self):

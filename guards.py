@@ -1,12 +1,11 @@
 """Server-side refusal of a closed account — permission class and middleware.
 
 ``is_active`` is not a safe answer to "may this account still act?". It is a
-plain boolean on the user row that any component syncing a user from a JWT
-claim can write back (stapel-core's ``jwt/utils.py`` does exactly that), so a
-token minted before the closure can resurrect the account it was closing.
-The closure row can not be written by a token, so this is what the gate
-reads: an account in ``deleting``/``deleted`` is refused whatever
-``is_active`` currently says.
+plain boolean that an admin form, a support script or another module can set,
+and in a split fleet it is only this service's own copy of the user row.
+(Tokens do not write it: since 0.43.0 stapel-core does not sync the account
+lifecycle from a claim.) The gate therefore reads the closure row: an account
+in ``deleting``/``deleted`` is refused whatever ``is_active`` currently says.
 
 Two surfaces, one predicate (:func:`stapel_gdpr.lifecycle.is_access_denied`):
 

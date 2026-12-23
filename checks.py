@@ -59,8 +59,10 @@ for that sentence to appear.
   dropped as unknown and the acknowledgement clock is missed. A fleet whose
   notifications run elsewhere cannot be asked from here; this check is
   silent there.
-* ``gdpr.W017`` — ``ERASURE_PROCESSING_ENABLED`` is off: no account is being
+* ``gdpr.W017`` — ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is off: no account is being
   erased, and closures whose grace ended are waiting.
+* ``gdpr.E019`` — ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is set to something
+  that is not a boolean. It counts as off.
 * ``gdpr.W018`` — accounts were reported erased without a receipt from a local
   owner that is registered now. It appeared after those erasures, so whatever
   it holds about them was never erased. Database-backed, a count only.
@@ -94,7 +96,7 @@ __all__ = [
     "check_data_owner_liveness",
     "check_closure_guard_wired",
     "check_erased_without_local_owner",
-    "check_erasure_processing_enabled",
+    "check_closure_processing_enabled",
     "check_export_storage",
     "check_requested_notification_types",
     "check_reregistration_hashes",
@@ -805,14 +807,29 @@ def check_requested_notification_types(app_configs=None, **kwargs):
     ]
 
 
-def check_erasure_processing_enabled(app_configs=None, **kwargs):
-    """``gdpr.W017`` — the stop switch is on. Never silent, whoever set it."""
-    if gdpr_settings.ERASURE_PROCESSING_ENABLED:
+def check_closure_processing_enabled(app_configs=None, **kwargs):
+    """``gdpr.W017`` — the stop switch is on; ``gdpr.E019`` — it is unreadable."""
+    from .orchestrator import closure_processing_switch
+
+    switch = closure_processing_switch()
+    if switch is None:
+        return [
+            Error(
+                'STAPEL_GDPR["ACCOUNT_CLOSURE_PROCESSING_ENABLED"] is '
+                f"{gdpr_settings.ACCOUNT_CLOSURE_PROCESSING_ENABLED!r}, which is "
+                "not a boolean. It is treated as off: no account closure is "
+                "being processed.",
+                hint="Use true or false (also 1/0, yes/no, on/off).",
+                id="gdpr.E019",
+            )
+        ]
+    if switch:
         return []
     return [
         CheckWarning(
-            'STAPEL_GDPR["ERASURE_PROCESSING_ENABLED"] is off: no account '
-            "erasure is started, retried or completed.",
+            'STAPEL_GDPR["ACCOUNT_CLOSURE_PROCESSING_ENABLED"] is off: no account '
+            "erasure is started, retried or completed. Entity erasures and "
+            "erasures opened directly are not covered.",
             hint="Meant for a rollout or an incident. Turn it back on; the "
                  "statutory clock of every waiting closure keeps running.",
             id="gdpr.W017",
@@ -871,7 +888,7 @@ def register_checks() -> None:
     register(check_export_storage, "gdpr")
     register(check_closure_guard_wired, "gdpr")
     register(check_requested_notification_types, "gdpr")
-    register(check_erasure_processing_enabled, "gdpr")
+    register(check_closure_processing_enabled, "gdpr")
     register(check_reregistration_hashes, "gdpr", "database")
     register(check_erased_without_local_owner, "gdpr", "database")
     register(check_data_owner_liveness, "gdpr", "database")

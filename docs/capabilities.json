@@ -190,7 +190,7 @@
       "name": "process_expired_grace_periods",
       "kind": "gate_function",
       "path": "stapel_gdpr.tasks.process_expired_grace_periods",
-      "intent": "The Celery task that actually calls GDPROrchestrator.execute_deletion() for every account whose 30-day grace period elapsed, skipping users under an active LegalHold, and retries unfinished erasures (see manage.py gdpr_stuck_erasures); ERASURE_PROCESSING_ENABLED stops it. The ONLY path from a scheduled closure to a real erasure: without get_gdpr_beat_schedule() the endpoints work and no account is ever deleted."
+      "intent": "The Celery task that actually calls GDPROrchestrator.execute_deletion() for every account whose 30-day grace period elapsed, skipping users under an active LegalHold, and retries unfinished erasures (see manage.py gdpr_stuck_erasures); ACCOUNT_CLOSURE_PROCESSING_ENABLED stops it. The ONLY path from a scheduled closure to a real erasure: without get_gdpr_beat_schedule() the endpoints work and no account is ever deleted."
     },
     {
       "name": "purge_expired_exports",

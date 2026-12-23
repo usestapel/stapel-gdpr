@@ -7,10 +7,9 @@ observers a host wires onto the user row ever fire — including stapel-auth's
 activation observer, the single place that announces ``user.deactivated``.
 The consequence was not cosmetic: nothing revoked the user's sessions, so
 every access token minted before the closure kept working for its full
-lifetime, and a service that syncs the user row from a JWT claim could write
-``is_active=True`` straight back over the closure.
+lifetime.
 
-Three things close that, and they are separate on purpose:
+Four things close that, and they are separate on purpose:
 
 1. :func:`set_active` writes through the model instance, so every registered
    observer sees the transition (stapel-auth's included) and the events it
@@ -21,9 +20,10 @@ Three things close that, and they are separate on purpose:
    ``ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION``.
 3. :func:`access_state` is the server-side answer to "is this account
    closed?", read from the closure row rather than from ``is_active``.
-   ``is_active`` is a claim a stale token can flip back; the closure row is
-   not, so the gate in :mod:`stapel_gdpr.guards` keeps refusing a deleting
-   account even if something re-activates the user behind our back.
+   ``is_active`` is a plain flag that an admin or a script can set (a token
+   cannot: stapel-core does not sync it from the claim), so the gate in
+   :mod:`stapel_gdpr.guards` keeps refusing a deleting account even if
+   something re-activates the user behind our back.
 4. :func:`erase_identity` erases the primary user row itself. Providers
    deleted their own adjunct tables and every one of them left ``users.User``
    — email, phone, password hash — untouched, because the row belonged to
@@ -117,6 +117,9 @@ def is_user_active(user_id) -> bool:
     that is being erased a set flag means somebody reopened the account. Logins
     prove nothing here: a user in grace may log in to cancel. A deleted row is
     not active.
+
+    This reads the local user table. In a split fleet that is this service's
+    own copy: an account restored only in the auth service is not seen.
     """
     return get_user_model().objects.filter(pk=user_id, is_active=True).exists()
 

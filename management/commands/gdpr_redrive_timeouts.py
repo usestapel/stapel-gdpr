@@ -5,7 +5,9 @@ the sweep flips silent parts to TIMEOUT and stops, and the requeue-after-
 restore command only looks at DELETED requests. This command re-opens each
 TIMEOUT request, resets its unanswered parts with a fresh deadline, re-emits
 the original ``gdpr.erasure.requested`` under the same correlation id and
-finalizes the request as soon as the receipts are complete.
+finalizes the request as soon as the receipts are complete. For an account whose
+local work is done it repeats ``user.deleted`` too, which the worker never does:
+this command is what reaches an owner that listens to ``user.deleted`` only.
 
 Idempotent: only requests still in TIMEOUT are touched, under a row lock, so
 a second run (or a concurrent one) finds nothing to do. ``--dry-run`` prints
@@ -13,13 +15,13 @@ counts only and writes nothing; it counts with the same planner the apply
 path uses.
 
 An account erasure is left alone (``blocked``) when its user is active again or
-under a legal hold, when its closure was cancelled, or when a local owner has no receipt and the identity is
-already erased. Refused while ``ERASURE_PROCESSING_ENABLED`` is off.
+under a legal hold, when its closure was cancelled, or when a local owner has no
+receipt and the identity is already erased. Refused while ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is off.
 """
 from django.core.management.base import BaseCommand, CommandError
 
 from stapel_gdpr.models import ErasureRequest
-from stapel_gdpr.orchestrator import erasure_processing_enabled, gdpr_orchestrator
+from stapel_gdpr.orchestrator import closure_processing_enabled, gdpr_orchestrator
 
 
 class Command(BaseCommand):
@@ -57,8 +59,8 @@ class Command(BaseCommand):
         ids = list(qs.values_list("pk", flat=True))
 
         dry = options["dry_run"]
-        if not dry and not erasure_processing_enabled():
-            raise CommandError("nothing re-driven: erasure_disabled")
+        if not dry and not closure_processing_enabled():
+            raise CommandError("nothing re-driven: closure_processing_disabled")
         blocked = 0
         requests = parts = failed = undeclared = local = 0
         finalized = skipped = 0

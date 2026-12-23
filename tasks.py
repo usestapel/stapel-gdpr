@@ -370,7 +370,7 @@ def process_expired_grace_periods():
     stuck. Overlapping runs are safe: each closure is claimed atomically. One
     run takes at most ``ERASURE_RETRY_BATCH`` unfinished erasures, oldest first.
 
-    Does nothing while ``ERASURE_PROCESSING_ENABLED`` is off.
+    Does nothing while ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is off.
 
     Users under an unreleased legal hold are skipped — their closure stays
     in GRACE until the hold is released (GDPR Art. 17(3)).
@@ -381,13 +381,13 @@ def process_expired_grace_periods():
     from .metrics import refresh_erasure_gauges
     from .models import AccountClosureRequest, LegalHold
     from .orchestrator import (
-        erasure_processing_enabled,
+        closure_processing_enabled,
         gdpr_orchestrator,
         log_processing_disabled,
         maybe_running_in_previous_release,
     )
 
-    if not erasure_processing_enabled():
+    if not closure_processing_enabled():
         log_processing_disabled()
         refresh_erasure_gauges()
         return
@@ -402,6 +402,7 @@ def process_expired_grace_periods():
     ).order_by('grace_ends_at', 'pk')
     expired = open_rows.filter(
         status=AccountClosureRequest.STATUS_GRACE, grace_ends_at__lte=now,
+        erasure_stuck_at__isnull=True,
     )
     unfinished = open_rows.filter(
         Q(erasure_next_attempt_at__isnull=True) | Q(erasure_next_attempt_at__lte=now),

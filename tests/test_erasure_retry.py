@@ -569,10 +569,16 @@ class TestUserDeletedOnce:
         for _ in range(3):
             self._time_out(closure)
             _run_worker(closure)
+        assert _events(user, "gdpr.erasure.requested") == 4
+        assert _events(user, "user.deleted") == 1
+
+        # The operator's command is what reaches a `user.deleted`-only owner.
         self._time_out(closure)
         call_command("gdpr_redrive_timeouts", stdout=StringIO())
         assert _events(user, "gdpr.erasure.requested") == 5
-        assert _events(user, "user.deleted") == 1
+        assert _events(user, "user.deleted") == 2
+        call_command("gdpr_redrive_timeouts", stdout=StringIO())
+        assert _events(user, "user.deleted") == 2
 
     def test_local_work_completing_while_the_request_is_timed_out(self, user):
         self.flaky.failures = 1
@@ -586,6 +592,52 @@ class TestUserDeletedOnce:
         assert closure.erasure.state == ErasureRequest.STATE_ERASING
         assert _events(user, "gdpr.erasure.requested") == 2
         assert _events(user, "user.deleted") == 1
+
+    def test_the_command_finishing_the_local_work_emits_it_once(self, user):
+        self.flaky.failures = 1
+        closure = _run_worker(_due_closure(user))
+        self._time_out(closure)
+        call_command("gdpr_redrive_timeouts", stdout=StringIO())
+        closure.refresh_from_db()
+        assert closure.local_erasure_done
+        assert _events(user, "user.deleted") == 1
+
+
+@pytest.fixture
+def twice(monkeypatch):
+    """A library that registers a provider AND a comm owner under one name."""
+    from stapel_core.comm import action_registry
+    from stapel_core.gdpr import register_gdpr_owner
+    from stapel_core.gdpr.owners import _reset_gdpr_owners
+
+    monkeypatch.setattr(action_registry, "_subscribers", {
+        name: list(handlers) for name, handlers in action_registry._subscribers.items()
+    })
+    provider, asked = Provider("twice"), []
+
+    def erase(subject_type, subject_key, workspace_id):
+        asked.append(subject_key)
+        return {"rows": 0}
+
+    gdpr_registry.register(provider)
+    register_gdpr_owner("twice", ("account",), erase)
+    yield asked
+    gdpr_registry._providers.remove(provider)
+    _reset_gdpr_owners()
+
+
+@pytest.mark.django_db
+def test_a_receipt_repeated_after_the_identity_is_gone_is_not_an_error(
+    settings, user, twice, caplog,
+):
+    """Its answer to `user.deleted` comes last, about a part long done."""
+    settings.STAPEL_GDPR = gdpr_conf(DATA_OWNERS=["twice"], DATA_OWNERS_VERSION="twice-1")
+    with caplog.at_level(logging.DEBUG):
+        closure = _run_worker(_due_closure(user))
+    assert closure.status == DELETED
+    assert twice == [str(user.pk)] * 2
+    assert "already done or unknown" in caplog.text
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 @pytest.mark.django_db

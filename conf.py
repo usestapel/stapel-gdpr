@@ -61,11 +61,13 @@ Configure in Django settings::
         # Unfinished erasures one worker run takes, oldest first; 0 = no
         # limit. Closures whose grace just ended are not counted.
         "ERASURE_RETRY_BATCH": 100,
-        # The stop switch. False: no account erasure is started, retried or
-        # certified by this process, and no silent owner is asked again.
-        # Receipts are still stored, closures can still be opened and
-        # cancelled. For a rollout or an incident; gdpr.W017 while off.
-        "ERASURE_PROCESSING_ENABLED": True,
+        # The stop switch for account closures. False: no account erasure is
+        # started, retried or certified by this process, and no silent owner
+        # is asked again. Receipts are still stored, closures can still be
+        # opened and cancelled. For a rollout or an incident; gdpr.W017 while
+        # off. Entity erasures are not covered. Anything but a boolean or
+        # 1/true/yes/on/0/false/no/off counts as off and is gdpr.E019.
+        "ACCOUNT_CLOSURE_PROCESSING_ENABLED": True,
         # How long an owner may stay silent after `probe_data_owners` before
         # gdpr.W006 reports it at boot. Silence is a finding, not a log line:
         # an owner that never answers is an owner whose erasures will time
@@ -186,7 +188,7 @@ gdpr_settings = AppSettings(
         "OWNER_TIMEOUT_HOURS": 24,
         "ERASURE_MAX_ATTEMPTS": 10,
         "ERASURE_RETRY_BATCH": 100,
-        "ERASURE_PROCESSING_ENABLED": True,
+        "ACCOUNT_CLOSURE_PROCESSING_ENABLED": True,
         "OWNER_ALIVE_MAX_AGE_HOURS": 48,
         "ERASURE_AUTHORIZER": "",
         "SUBPROCESSORS": [],
@@ -205,6 +207,9 @@ gdpr_settings = AppSettings(
         "ALLOW_ERASURE_WITHOUT_RECEIPTS": False,
         "ALLOW_CLOSURE_WITHOUT_SESSION_REVOCATION": False,
     },
+    # Parsed by orchestrator.closure_processing_switch: a typo must read as
+    # "off", and core would answer it with the default, which is "on".
+    env_raw=("ACCOUNT_CLOSURE_PROCESSING_ENABLED",),
 )
 
 __all__ = ["gdpr_settings"]

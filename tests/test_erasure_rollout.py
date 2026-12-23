@@ -11,7 +11,7 @@ from datetime import timedelta
 from io import StringIO
 
 import pytest
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.utils import timezone
 
 from stapel_core.comm import emit
@@ -249,6 +249,50 @@ class TestOldPodCancelsARunningErasure:
         assert closure.erasure_last_error == "UserActiveDuringErasure"
         assert [p.anonymized for p in providers] == [0, 0]
 
+    @pytest.fixture
+    def cancelled_then_suspended(self, user, providers):
+        """The same row; later the user was suspended for another reason."""
+        closure = _due_closure(user)
+        old = OldWorker(closure)
+        old_cancel(closure)
+        old.save_status()
+        lifecycle.set_active(user.pk, False)
+        return closure
+
+    def test_nor_when_the_user_is_inactive_again(
+        self, user, providers, cancelled_then_suspended,
+    ):
+        closure = cancelled_then_suspended
+        code, out = _command("--pending")
+        assert code == 0 and "cancelled=yes" in out and "user=active" not in out
+
+        process_expired_grace_periods()
+        closure.refresh_from_db()
+        assert closure.is_erasure_stuck
+        assert closure.erasure_last_error == "CancelledDuringErasure"
+        assert [p.anonymized for p in providers] == [0, 0]
+        assert not ErasureRequest.objects.exists()
+
+        with pytest.raises(CommandError, match="closure_cancelled"):
+            _command("--redrive", str(closure.pk))
+        code, out = _command("--redrive", str(closure.pk), "--erase-active-user")
+        assert (code, "erased" in out) == (0, True)
+        closure.refresh_from_db()
+        assert (closure.status, closure.cancelled_at) == (DELETED, None)
+
+    def test_nor_by_the_timeout_re_drive(self, user, providers, cancelled_then_suspended):
+        closure = cancelled_then_suspended
+        gdpr_orchestrator.request_erasure(
+            "account", str(user.pk), closure=closure, correlation_id=str(uuid.uuid4()),
+        )
+        ErasureRequest.objects.update(state=ErasureRequest.STATE_TIMEOUT)
+        SEEN.clear()
+        call_command("gdpr_redrive_timeouts", stdout=StringIO())
+        closure.refresh_from_db()
+        assert closure.erasure_last_error == "CancelledDuringErasure"
+        assert SEEN == []
+        assert [p.anonymized for p in providers] == [0, 0]
+
 
 @pytest.mark.django_db
 class TestProcessingOffDuringTheRollout:
@@ -256,12 +300,12 @@ class TestProcessingOffDuringTheRollout:
 
     @pytest.fixture(autouse=True)
     def _off(self, settings, providers):
-        settings.STAPEL_GDPR = {**settings.STAPEL_GDPR, "ERASURE_PROCESSING_ENABLED": False}
+        settings.STAPEL_GDPR = {**settings.STAPEL_GDPR, "ACCOUNT_CLOSURE_PROCESSING_ENABLED": False}
         self.settings = settings
 
     def _enable(self):
         self.settings.STAPEL_GDPR = {
-            **self.settings.STAPEL_GDPR, "ERASURE_PROCESSING_ENABLED": True,
+            **self.settings.STAPEL_GDPR, "ACCOUNT_CLOSURE_PROCESSING_ENABLED": True,
         }
 
     def test_an_old_worker_is_the_only_one_erasing(self, user, providers):
@@ -309,7 +353,7 @@ class TestProcessingOffDuringTheRollout:
 
 @pytest.mark.django_db
 def test_the_listing_shows_a_row_of_the_previous_release(settings, user):
-    settings.STAPEL_GDPR = gdpr_conf(DATA_OWNERS=["remote"], ERASURE_PROCESSING_ENABLED=False)
+    settings.STAPEL_GDPR = gdpr_conf(DATA_OWNERS=["remote"], ACCOUNT_CLOSURE_PROCESSING_ENABLED=False)
     closure = _due_closure(user)
     OldWorker(closure).save_status()
     code, out = _command("--pending")

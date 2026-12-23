@@ -1,19 +1,21 @@
 """List account erasures the worker gave up on, and re-drive one.
 
     python manage.py gdpr_stuck_erasures                 # stuck only
-    python manage.py gdpr_stuck_erasures --pending       # everything in `deleting`
+    python manage.py gdpr_stuck_erasures --pending       # and everything in `deleting`
     python manage.py gdpr_stuck_erasures --redrive 42    # by closure id
     python manage.py gdpr_stuck_erasures --redrive 42 --erase-active-user
 
 A re-drive starts one attempt now with a fresh attempt budget; providers that
 already have a receipt are not run again. Rows are named by closure id only.
 
-``user=active`` marks a closure whose account was reactivated. The worker does
-not erase it: it becomes stuck. ``--redrive`` refuses it too, unless
-``--erase-active-user`` says that the account is to be erased anyway; it is
-then deactivated and its sessions are revoked first.
+``user=active`` marks a closure whose account was reactivated, ``cancelled=yes``
+one that was cancelled and then set back to ``deleting`` by a 0.9.6 worker. The
+worker erases neither: they become stuck. ``status=grace`` means that the erasure
+had not begun, so the closure can still be cancelled. ``--redrive`` refuses all
+three, unless ``--erase-active-user`` says that the account is to be erased
+anyway; an active one is then deactivated and its sessions are revoked first.
 
-While ``ERASURE_PROCESSING_ENABLED`` is off the listing says so and a re-drive
+While ``ACCOUNT_CLOSURE_PROCESSING_ENABLED`` is off the listing says so and a re-drive
 is refused.
 
 Exit codes:
@@ -21,8 +23,8 @@ Exit codes:
 * 0 — nothing is stuck; or the re-driven erasure completed or now waits for
   its remote owners' receipts;
 * 1 — the re-drive was refused: unknown closure, not being erased, processing
-  switched off, under a legal hold, its user is active, its sessions cannot be
-  revoked, or another run owns it (also any unexpected error);
+  switched off, under a legal hold, its user is active, it was cancelled, its
+  sessions cannot be revoked, or another run owns it (also any unexpected error);
 * 2 — bad command line;
 * 3 — stuck erasures exist; or the re-driven attempt failed again.
 """
@@ -33,7 +35,7 @@ from stapel_gdpr.errors import SessionRevocationUnavailable
 from stapel_gdpr.lifecycle import is_user_active
 from stapel_gdpr.metrics import refresh_erasure_gauges
 from stapel_gdpr.models import AccountClosureRequest, ErasureRequest
-from stapel_gdpr.orchestrator import erasure_processing_enabled, gdpr_orchestrator
+from stapel_gdpr.orchestrator import closure_processing_enabled, gdpr_orchestrator
 
 EXIT_UNFINISHED = 3
 
@@ -57,7 +59,8 @@ class Command(BaseCommand):
         )
         parser.add_argument(
             '--erase-active-user', action='store_true',
-            help='With --redrive: erase the account although it is active again.',
+            help='With --redrive: erase the account although it is active again '
+                 'or its closure was cancelled.',
         )
 
     def handle(self, *args, **options):
@@ -94,11 +97,9 @@ class Command(BaseCommand):
         )
 
     def _list(self, include_pending):
-        if not erasure_processing_enabled():
-            self.stdout.write('erasure processing: disabled')
-        rows = AccountClosureRequest.objects.filter(
-            status=AccountClosureRequest.STATUS_DELETING,
-        ).order_by('grace_ends_at', 'pk')
+        if not closure_processing_enabled():
+            self.stdout.write('account closure processing: disabled')
+        rows = AccountClosureRequest.unfinished_erasures().order_by('grace_ends_at', 'pk')
         stuck = rows.filter(erasure_stuck_at__isnull=False)
         for closure in rows if include_pending else stuck:
             self.stdout.write(self._line(closure))
@@ -118,5 +119,7 @@ class Command(BaseCommand):
             f'last_error={closure.erasure_last_error or "-"} '
             f'days_since_grace={overdue} '
             f'next_attempt={next_at.isoformat() if next_at else "-"}'
+            f'{" status=grace" if closure.status == closure.STATUS_GRACE else ""}'
             f'{" user=active" if is_user_active(closure.user_id) else ""}'
+            f'{" cancelled=yes" if closure.cancelled_at else ""}'
         )
