@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.1] — 2026-12-24
 
 patch: an account erasure is complete only when every service that keeps a copy
 of the user row has confirmed. For a patch it carries a lot:
@@ -62,12 +62,14 @@ Nothing changes for a deployment that declares every mirror under its own name.
   differs from the version it was taken under. The request is then judged by the
   present inventory: a newly declared mirror gets a part and is asked, and with
   every declared and listed mirror confirmed it completes. A sender that still
-  has no name holds it again.
+  has no name holds it again. So change the version **together with** the
+  corrected inventory, never before it: the change alone ends this hold, and the
+  erasure completes without the service.
 - **Either**: the existing waiver `ALLOW_ERASURE_WITHOUT_RECEIPTS`, which
   completes it as `incomplete`.
 
-A re-drive, a timeout or the passing of time alone never does. The request is judged when
-a receipt arrives, when the worker retries the closure, on a re-drive, and, when
+A re-drive, a timeout or the passing of time alone never does. The request is
+judged when a receipt arrives, when the worker retries the closure, on a re-drive, and, when
 it has no closure and no open part, by the hourly sweep.
 
 ### Upgrade
@@ -110,7 +112,8 @@ undeclared mirror), not on a live deployment.
 6. **When no 0.10.0 process is left**, remove the switch.
 7. **After the next daily owner probe** run `manage.py check --database default`.
    `gdpr.W026` names the mirrors that are still not declared. Declare them and
-   change `DATA_OWNERS_VERSION` again.
+   change `DATA_OWNERS_VERSION` again. Before that probe `gdpr.W006` lists the
+   newly declared names as silent; it goes away with their first answer.
 8. **Look at the open erasures**: `mirror_problems` in the status response or the
    admin names what each one waits for. After the correction:
    - a closure goes on with the worker's next attempt (at most 24 hours later); a
@@ -136,10 +139,9 @@ undeclared mirror), not on a live deployment.
    Exit codes: `0` nothing is listed; `3` the main list has entries; `4` only the
    section with an unknown arrival has.
 
-   The main list has the erasures that completed while the missing
-   service was known here, and those closed under a shared name. A second section
-   has those for which nothing says whether
-   the service kept copies at the time: **a mirror that 0.10.0 did not wait for is
+   The main list has the erasures that completed while the missing service was
+   known here, and those closed under a shared name. A second section has those
+   for which nothing says whether the service kept copies at the time: **a mirror that 0.10.0 did not wait for is
    normally there, so read it.** Erasures that completed before the service first
    answered here are only counted. A service that joined the fleet later cannot
    hold those accounts, but one that ran for a while without answering the probe
@@ -167,7 +169,8 @@ undeclared mirror), not on a live deployment.
     lists the account.
 11. **Rolling back** to 0.10.0 needs no schema change. 0.10.0 then completes
     erasures by its own rule again: run the audit after returning. Reversing
-    `0009` deletes the per-service receipts and the holds. While the tables exist,
+    `0009` deletes the per-service receipts, the holds, and the probe answers of
+    owners whose name is longer than 50 characters. While the tables exist,
     0.10.0 cannot delete an `ErasureRequest` row that has such rows; this library
     never deletes them.
 
@@ -195,6 +198,13 @@ answers the next probe under the shared name and holds erasures again.
   no mirror eraser. `IDENTITY_MIRRORS` is as complete as the host makes it.
 - An alive answer older than `OWNER_ALIVE_MAX_AGE_HOURS` holds no new erasure: a
   mirror that was switched off with its database kept is forgotten after that.
+- Between a new `DATA_OWNERS_VERSION` with a complete `IDENTITY_MIRRORS` and the
+  next owner probe, a service that still has no name and is not listed holds no
+  erasure. Its receipt, if one comes, does.
+- Behind a shared name that is a declared owner, the services in
+  `IDENTITY_MIRRORS` are what an erasure waits for. Removing one from the list
+  while it has not answered ends that wait, unless it answered the probe
+  recently.
 - `DATA_OWNERS_VERSION` is the only sign of a corrected inventory. Changed
   settings under the same version do not end the hold of an unnamed service.
 - Two services with the same `STAPEL_SERVICE_NAME` cannot be told apart. The

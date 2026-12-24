@@ -47,7 +47,7 @@ Public API (`stapel_gdpr.__all__`, lazily imported): `LegalHold`, `gdpr_orchestr
 | `SUBPROCESSORS` | `[]` | Processors and their contractual deletion windows: `[{"name": "openai", "window_days": 30}]`. One `SubprocessorObligation` per entry when an erasure completes; `fully_erased_by` is the max of our `due_at` and theirs |
 | `DSAR_STAFF_EMAILS` | `[]` | Where `gdpr.dsar.opened` goes. Empty means nobody is told a request arrived, which is how a 30-day statutory clock is missed |
 | `IDENTITY_MIRRORS` | `[]` | Services that keep a copy of the user row, by service name. Each must be a declared owner `identity_mirror:<service>` (`gdpr.E025`). Tells which services stand behind a shared `identity_mirror` owner (`gdpr.W024`). See [Identity mirrors](#identity-mirrors) |
-| `DATA_OWNERS_VERSION` | `""` | Stamped onto each closure (`registry_version`) so an audit can tell which inventory certified it. Bump whenever `DATA_OWNERS` or `IDENTITY_MIRRORS` changes: only then is a held erasure judged by the new inventory |
+| `DATA_OWNERS_VERSION` | `""` | Stamped onto each closure (`registry_version`) so an audit can tell which inventory certified it. Bump whenever `DATA_OWNERS` or `IDENTITY_MIRRORS` changes, together with it: a new version ends the hold of a mirror that did not say its name |
 | `OWNER_TIMEOUT_HOURS` | `24` | Default per-owner receipt deadline; `sweep_deletion_deadlines` flips overdue parts to `timeout`, which keeps blocking `deleted` and emits `gdpr.erasure.timeout` |
 | `ERASURE_MAX_ATTEMPTS` | `10` | Failed attempts an account erasure gets before the worker marks it stuck, counted separately for the local work and for silent remote owners. Spaced 15 min doubling to 24 h: ten local failures take about 3.5 days |
 | `ERASURE_RETRY_BATCH` | `100` | Unfinished account erasures one worker run takes, oldest first; `0` = no limit |
@@ -136,8 +136,8 @@ An account erasure is held open, and names the service in `mirror_problems`,
 while a service known to mirror is not declared. Known means: listed in
 `IDENTITY_MIRRORS`, registered in this process, answering `gdpr.owner.probe`
 within `OWNER_ALIVE_MAX_AGE_HOURS`, or having sent a receipt for this erasure
-(`gdpr.W026`). The hold is a `MirrorHold` row. `DATA_OWNERS_OPT_OUT` does not exempt a mirror. A receipt that
-arrives after completion turns the `outcome` to `incomplete`. **A mirror that is
+(`gdpr.W026`). The hold is a `MirrorHold` row. `DATA_OWNERS_OPT_OUT` does not
+exempt a mirror. A receipt that arrives after completion turns the `outcome` to `incomplete`. **A mirror that is
 in none of these is unknown here**: this service cannot read other services'
 settings or tables.
 
@@ -148,7 +148,7 @@ judged by the present inventory, which may hold it again. Neither time, nor a
 timeout, nor a re-drive ends one. A named service that is gone for good is left to
 the waiver `ALLOW_ERASURE_WITHOUT_RECEIPTS`, which reports `incomplete`;
 `DATA_OWNERS_OPT_OUT` does not cover it. So correct `DATA_OWNERS` **and**
-change the version; open erasures then go on by themselves: the service gets a
+change the version, in one step; open erasures then go on by themselves: the service gets a
 part and is asked, and a receipt it already sent counts. A closure that is
 already stuck needs `--redrive`.
 
