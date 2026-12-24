@@ -11,7 +11,7 @@ Stapel ground rules apply: modules never import each other; all cross-module com
 | Data export (GDPR Art. 15/20) | `POST user/data-export/{request,status,download}` (`urls.py`), `GDPROrchestrator.request_export/run_export` | Fan-out to all declared data owners; 24 h assembly deadline (partial archive after that, swept hourly), single-use download token (`DOWNLOAD_TTL_HOURS`, POST body only, archive deleted on use), 30-day cooldown per user. Expiry revokes the token at once; the archive key stays on the row (`cleanup_pending`, `cleanup_attempts`, `cleanup_next_attempt_at`) until the store confirms the object deleted or absent — an `exists`/`delete` error is never read as absence. `purge_expired_exports` retries with exponential backoff (15 min doubling, 24 h cap, never gives up); `reconcile_export_store` (daily) deletes only archive-shaped keys (`exports/<uuid4>/export_<id>[_<suffix>].zip`) of a known retired request that no row names — foreign files, malformed keys and keys of live, in-progress or unknown requests are never touched |
 | Account closure & deletion (Art. 17) | `POST user/account/{close,cancel-close}`, `GET user/account/close/status`, `GDPROrchestrator.initiate_closure/cancel_closure/execute_deletion` | 30-day grace period; the account is deactivated **through the model** (observers fire) and all sessions are revoked, or the closure is refused; deletion = local `GDPRProvider`s + erasure of the primary `users.User` row + `user.deleted` comm fan-out + per-owner receipts. Because the closure revokes the caller's own session, the 202 carries a signed single-purpose `closure_token` (`X-Closure-Token`) that polls and cancels that one closure without any session — see [Closure flow](#closure-flow--who-holds-a-credential-at-each-step) |
 | Server-side closed-account gate | `guards.AccountNotClosed` (on every view here), `guards.AccountClosureGuardMiddleware` (host-wired), `lifecycle.access_state` | Reads the closure row, never `is_active` — setting `is_active` back on the user row cannot reopen an erasing account |
-| Subject-scoped erasure (Art. 17) | `POST erasures`, `GET erasures/{id}`, `GET me/erasures`, `GDPROrchestrator.request_erasure` | The account's machine, generalized: a `workspace`/`meeting`/`recording`/`document`/`file` gets the same purge SLA (`ERASURE_SLA_DAYS`), the same one-receipt-per-owner ledger and the same refusal to self-certify. No grace — the host already removed it from the UI. Authorization is the host's `ERASURE_AUTHORIZER` |
+| Subject-scoped erasure (Art. 17) | `POST erasures`, `GET erasures/{id}`, `GET me/erasures`, `GDPROrchestrator.request_erasure` | The account's machine, generalized: a `workspace`/`meeting`/`recording`/`document`/`file` gets the same purge SLA (`ERASURE_SLA_DAYS`), the same one-receipt-per-owner ledger and the same refusal to self-certify. No grace — the host already removed it from the UI. Authorization is the host's `ERASURE_AUTHORIZER`. An `account` is different, see [Erasing an account without a grace period](#erasing-an-account-without-a-grace-period) |
 | Erasure intake from another service | `gdpr.erasure.open` (Action), `gdpr.erasure.request` (Function), `stapel_gdpr.client.request_erasure` / `CommErasureClient` | `request_erasure` is an in-process call, and the owner that detects the need (a retention purge, a delete view in another container) cannot reach it. The client helper picks the Function when a comm transport is configured and the orchestrator otherwise, so an owner library points one dotted path at it and works in both deployments. Idempotent on a caller-supplied `idempotency_key`: at-least-once delivery must not mint two erasures for one subject |
 | Erasure completeness | `owners.data_owner_report()`, `ErasurePart.receipt_id/deadline`, `checks.py` | An erasure flips to `deleted` only when every owner **claiming that subject type** returned a durable receipt against a registry with no missing/undeclared owners (and, for an account, the primary identity is gone). Silence times out, keeps blocking, and emits `gdpr.erasure.timeout` |
 | Data-owner name agreement | `declarations.installed_owner_declarations()`, `gdpr.E009/E010/W011/W012`, `STAPEL_GDPR["DATA_OWNERS_OPT_OUT"]` | The host's inventory is compared with what the **installed libraries** declare (`register_gdpr_owner`, then `GDPRProvider.section`, then the module constants `OWNER`/`SUBJECT_TYPES`). An app label is not an owner name — the `cdn` app owns `media` — and a library the inventory omits is a store no erasure ever waits for, which has no symptom at all |
@@ -20,7 +20,8 @@ Stapel ground rules apply: modules never import each other; all cross-module com
 | Subprocessor ledger | `STAPEL_GDPR["SUBPROCESSORS"]`, `SubprocessorObligation`, `subprocessors.record_subprocessor_obligations`, `ErasureRequest.fully_erased_by` | One row per processor per erasure with the date its contractual window closes, so "erased from our systems on X; from every processor by Y" is two queryable dates |
 | Timed-out erasure re-drive | `manage.py gdpr_redrive_timeouts [--dry-run] [--subject-type T] [--limit N]`, `GDPROrchestrator.redrive_timed_out` | Resets unanswered parts of TIMEOUT requests, re-emits `gdpr.erasure.requested` (and, once the local work is done, `user.deleted`) under the same correlation id, finalizes on the last receipt. Idempotent: only rows still in TIMEOUT, under a row lock. A late receipt that completes a TIMEOUT request also finalizes it |
 | Unfinished account erasure | `process_expired_grace_periods`, `manage.py gdpr_stuck_erasures [--pending \| --redrive CLOSURE_ID [--erase-active-user]]`, `GDPROrchestrator.redrive_closure`, `gdpr.erasure.stuck`, `ACCOUNT_CLOSURE_PROCESSING_ENABLED`, `metrics.py` | A closure left in `deleting` is retried with backoff up to `ERASURE_MAX_ATTEMPTS`, then marked stuck (`erasure_stuck_at`, status unchanged) until an operator re-drives it — see [Unfinished erasures](#unfinished-erasures) |
-| Backup restore re-queue | `manage.py gdpr_requeue_after_restore --restored-from <iso>` | The one operation that silently undoes a completed erasure. Idempotent by construction: the clone FKs its source and `(origin, source_request)` is unique |
+| Backup restore re-queue | `manage.py gdpr_requeue_after_restore --restored-from <iso>` | The one operation that silently undoes a completed erasure. Idempotent by construction: the clone FKs its source and `(origin, source_request)` is unique. Exit code 1 when an account is still on file; see [After a backup restore](#after-a-backup-restore) |
+| Account identity audit | `manage.py gdpr_audit_account_identity [--ids-only \| --json] [--limit N]` | Read-only: account erasures whose user row still holds an e-mail, phone or user name. Exit codes: `0` nothing listed, `3` at least one |
 | Legal hold (Art. 17(3)) | `LegalHold` model, `LegalHold.is_held(user_id)`; Django admin | Blocks `initiate_closure` and `execute_deletion`; held users skipped by grace-period worker and retention cleanup |
 | Re-registration detection | `is_reregistration`, `store_hashes`, `compute_hash` (`reregistration.py`), `ReRegistrationHash` model | One purpose-bound keyed HMAC-SHA256 of normalized email/phone, 24-month retention (`RETENTION = 730 days`); hashes captured automatically before erasure. Rows written around `store_hashes` are `scheme='unverified'`, never match, and are reported by `gdpr.E004` |
 | Background workers | `tasks.py`: `run_data_export`, `sweep_pending_exports`, `process_expired_grace_periods`, `check_inactive_accounts`, `run_retention_cleanup`, `purge_expired_exports`, `reconcile_export_store`, `sweep_deletion_deadlines`, `probe_data_owners`, `sweep_dsar_deadlines`; `get_gdpr_beat_schedule()` | Celery tasks when celery is installed (`stapel-gdpr[celery]`), inline `InlineTask`s otherwise; host composes the beat schedule (or cron) explicitly |
@@ -184,12 +185,66 @@ A declared owner that listens only to `user.deleted` is reached again **only by
 that command**: the worker's re-ask sends `gdpr.erasure.requested` alone.
 Subscribe such an owner to `gdpr.erasure.requested`.
 
-**After a backup restore**, run
-`manage.py gdpr_requeue_after_restore --restored-from <the backup's ISO
-timestamp>`. This is the one operation that silently undoes a completed
-erasure, and the command is the whole runbook: it clones every erasure that
-completed inside the restored window as `origin="restore_requeue"` and
-re-dispatches it. Idempotent — a repeated or overlapping run writes nothing.
+#### Erasing an account without a grace period
+
+The user row belongs to no data owner. A closure erases it, and a closure is also
+what revokes the sessions, keeps the re-registration hashes and emits
+`user.deleted`. So an erasure of an `account` whose row still names a person is
+never done beside the closure:
+
+| Call | The row still names a person | The row is erased, or not in this service |
+|---|---|---|
+| `request_erasure("account", id)`: `gdpr_orchestrator`, `client`, the Function `gdpr.erasure.request`, the Action `gdpr.erasure.open` | **The account is closed at once, without a grace period**: deactivated, sessions revoked, owners asked, identity erased. It cannot be cancelled | The owners are asked again |
+| the same with `source_request` (a re-drive), and `gdpr_requeue_after_restore` | the same | the same |
+| `POST /erasures` | 400 `error.400.gdpr.unknown_subject_type`: a user closes their own account with `POST /user/account/close`, staff uses a DSAR or `initiate_closure` | The owners are asked again |
+
+The calls raise `ValueError`: `legal_hold`, also for an erased account, and
+`closure_already_pending` when an open closure is going to erase it. The Action
+logs that and drops the message. While `ACCOUNT_CLOSURE_PROCESSING_ENABLED` is
+off the account is deactivated and the request waits in `queued`.
+
+An account erasure completes only when the user row, **read at that moment**,
+holds no e-mail, phone or user name other than the tombstone. One without a
+closure (0.10.1 opened such) stays open while it does and is not erased
+automatically, because the account may be in use: re-drive it with
+`source_request`. `ALLOW_ERASURE_WITHOUT_RECEIPTS` does not waive this. What a
+host's own `PRIMARY_IDENTITY_ERASURE` callable wrote is recognised when a closure
+erased the row, the row is inactive, and its e-mail and phone are not the
+remembered ones; for an account that had neither, leave the user name empty.
+
+`manage.py gdpr_audit_account_identity` lists the erasures that still have an
+identity on the row.
+
+#### After a backup restore
+
+A restore silently undoes completed erasures: the owners' rows are back, and so is
+the user row with its e-mail, phone and a working login. **After every restore of
+the user database or of a data owner, and before the restored system serves
+traffic**, run
+
+```
+manage.py gdpr_requeue_after_restore --restored-from <the backup's ISO timestamp>
+```
+
+It takes every erasure that completed since the backup (and one day before it) and
+opens it again as `origin="restore_requeue"`. Every owner is asked again. A
+restored account is closed again as above: deactivated, sessions revoked, identity
+erased; an account whose row was not restored is only asked for. Keep
+`ACCOUNT_CLOSURE_PROCESSING_ENABLED` on, and let the owners' consumers run.
+
+- **Exit code 1**: an account is still on file, and the message names its request.
+  It is under a legal hold, has an open closure, or its erasure failed
+  (`gdpr_stuck_erasures --pending`). Settle it before serving traffic.
+- Exit code 0 says that no account it looked at is on file. Owners in other services may not have
+  answered yet: wait until the new requests are `deleted`.
+- It can be repeated. A re-opened erasure that has completed meanwhile is asked for
+  once more; nothing is erased twice.
+- **It works from the erasure records of this service.** When its own tables were
+  restored from the same backup, the erasures completed after the backup are not
+  on record any more and cannot be found. Export the `subject_type`, `subject_key`
+  and `completed_at` of recent `ErasureRequest` rows from the database BEFORE
+  overwriting it, or keep them outside, and call `request_erasure` for each one the
+  restore brought back.
 
 `LegalHold` is app-layer usable as-is: `LegalHold.objects.create(user_id=..., reason=..., created_by=...)` blocks closure/deletion; setting `released_at` releases it. `ReRegistrationHash` is written automatically before erasure; auth flows call `is_reregistration(email=..., phone=...)` at signup.
 
@@ -563,9 +618,13 @@ While it is off:
 - deadlines keep running: `sweep_deletion_deadlines` still marks silent owners
   and emits `gdpr.erasure.timeout`.
 
+An account that `request_erasure()`, `gdpr.erasure.open` or
+`gdpr_requeue_after_restore` is asked to erase is deactivated at once, and its
+request waits in `queued`: no owner is asked before processing is on again.
+
 It does not recall a `gdpr.erasure.requested` that is already out, and it does
-not cover erasures opened directly: `POST /erasures`, `gdpr.erasure.open`,
-`request_erasure()` and `gdpr_requeue_after_restore` still announce theirs.
+not cover erasures without a closure: other subjects, and accounts whose user row
+is already erased. Theirs are still announced.
 Releases before 0.10.0 do not know the switch.
 
 ### Concurrency

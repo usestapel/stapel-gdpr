@@ -57,8 +57,9 @@ def open_from_payload(payload: dict):
     """``{subject_type, subject_key, ...}`` -> the :class:`ErasureRequest`.
 
     The one place the wire payload becomes a call, shared by the Action and
-    the Function. Raises ``ValueError`` for a missing subject or a
-    ``subject_type`` outside ``STAPEL_GDPR["SUBJECT_TYPES"]``; the Action
+    the Function. Raises ``ValueError`` for a missing subject, a
+    ``subject_type`` outside ``STAPEL_GDPR["SUBJECT_TYPES"]``, and an account
+    under a legal hold or with an open closure; the Action
     handler logs that and drops the message (a redelivery cannot fix a typo),
     while the Function lets it reach the caller, which can.
     """

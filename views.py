@@ -73,7 +73,7 @@ from .guards import (
     erasure_visible,
     own_erasures,
 )
-from .lifecycle import is_access_denied
+from .lifecycle import is_access_denied, is_user_on_file
 from .models import (
     AccountClosureRequest,
     DataExportRequest,
@@ -83,6 +83,7 @@ from .models import (
     hash_download_token,
 )
 from .orchestrator import gdpr_orchestrator
+from .owners import SUBJECT_ACCOUNT
 from .serializers import (
     ClosureStatusSerializer,
     DataOwnerHealthSerializer,
@@ -813,7 +814,11 @@ class ErasureRequestView(GDPRAPIView):
             "its UI: one receipt slot per data owner that claims this subject "
             "type, a purge SLA in `due_at`, and a `gdpr.erasure.requested` "
             "action. Authorization is the host's `ERASURE_AUTHORIZER` "
-            "callable; the default is staff only."
+            "callable; the default is staff only. An `account` whose user row "
+            "still identifies a person is refused with "
+            "`error.400.gdpr.unknown_subject_type`: it is erased by closing it "
+            "(`POST /user/account/close`). One that is already erased is "
+            "accepted, and its data owners are asked again."
         ),
         request=inline_serializer(
             name="GDPRErasureRequest",
@@ -834,6 +839,7 @@ class ErasureRequestView(GDPRAPIView):
             202: ErasureStatusSerializer,
             400: StapelErrorSerializer,
             403: StapelErrorSerializer,
+            409: StapelErrorSerializer,
         },
         tags=["GDPR"],
     )
@@ -846,6 +852,11 @@ class ErasureRequestView(GDPRAPIView):
         if not erasure_authorized(request, subject_type, subject_key):
             return StapelErrorResponse(403, ERR_403_ERASURE_FORBIDDEN)
 
+        if subject_type == SUBJECT_ACCOUNT and is_user_on_file(subject_key):
+            # Closing an account has a grace period and a way back. This
+            # endpoint documents neither, so it does not close one.
+            return StapelErrorResponse(400, ERR_400_UNKNOWN_SUBJECT)
+
         try:
             erasure = gdpr_orchestrator.request_erasure(
                 subject_type,
@@ -856,6 +867,8 @@ class ErasureRequestView(GDPRAPIView):
         except ValueError as e:
             if str(e) == "unknown_subject_type":
                 return StapelErrorResponse(400, ERR_400_UNKNOWN_SUBJECT)
+            if str(e) == "legal_hold":
+                return StapelErrorResponse(409, ERR_409_LEGAL_HOLD)
             return error_500_internal()
 
         return StapelResponse(

@@ -15,7 +15,14 @@ backup's own clock and ours are never exactly the same) is cloned as
 Idempotent by construction rather than by a flag file: the clone carries a
 FK to the request it re-runs and ``(origin, source_request)`` is unique, so
 a second run for the same — or an overlapping — window re-derives the same
-pairs and writes nothing.
+pairs. A clone that completed inside the window is asked for once more, which
+erases nothing twice.
+
+**Accounts.** A restored user row names the person again and can log in. It is
+closed anew without a grace period: deactivated, sessions revoked, every owner
+asked, identity erased. The command ends with exit code 1 when an account it
+looked at is still on file, and names the request. Run it BEFORE the restored
+system serves traffic.
 """
 from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError
@@ -24,8 +31,11 @@ from django.utils.dateparse import parse_datetime
 
 from datetime import timedelta
 
+from stapel_gdpr import lifecycle
+from stapel_gdpr.errors import SessionRevocationUnavailable
 from stapel_gdpr.models import ErasureRequest
 from stapel_gdpr.orchestrator import gdpr_orchestrator
+from stapel_gdpr.owners import SUBJECT_ACCOUNT
 
 #: How far before the restore point to look. A backup's timestamp is the
 #: moment the snapshot started, not the moment every table in it was
@@ -75,6 +85,7 @@ class Command(BaseCommand):
         ).order_by("pk")
 
         requeued = skipped = 0
+        on_file = []
         for source in candidates:
             if options["dry_run"]:
                 self.stdout.write(
@@ -99,17 +110,19 @@ class Command(BaseCommand):
                 # concurrent run. That is the mechanism working, not an error.
                 skipped += 1
                 continue
-            except ValueError as e:
-                # A subject type that has since left SUBJECT_TYPES: report it
-                # rather than skipping quietly — the data is back and nothing
-                # is going to erase it.
+            except (ValueError, SessionRevocationUnavailable) as e:
+                # A subject type that has since left SUBJECT_TYPES, a legal
+                # hold, an open closure: report it rather than skipping quietly
+                # — the data is back.
                 self.stderr.write(
                     f"cannot re-queue request {source.pk} "
                     f"({source.subject_type}:{source.subject_key}): {e}"
                 )
                 skipped += 1
+                self._note_on_file(source, on_file)
                 continue
             requeued += 1
+            self._note_on_file(source, on_file)
             self.stdout.write(
                 f"re-queued {source.subject_type}:{source.subject_key} "
                 f"as request {clone.pk}"
@@ -122,3 +135,15 @@ class Command(BaseCommand):
                 f"{cutoff.isoformat()}; {skipped} skipped."
             )
         )
+        if on_file:
+            raise CommandError(
+                f"{len(on_file)} account(s) still identify a person, erased as request(s) "
+                f"{', '.join(map(str, on_file))}. See `gdpr_stuck_erasures --pending`; do not "
+                "serve traffic before they are erased, held or cleared by hand."
+            )
+
+    @staticmethod
+    def _note_on_file(source, on_file) -> None:
+        if (source.subject_type == SUBJECT_ACCOUNT
+                and lifecycle.is_user_on_file(source.subject_key)):
+            on_file.append(source.pk)

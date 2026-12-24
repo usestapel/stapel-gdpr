@@ -1,5 +1,121 @@
 # Changelog
 
+## [Unreleased]
+
+patch: an account erasure is not reported `deleted` while the user row still
+holds an e-mail, phone or user name.
+
+**Up to 0.10.1 some of these reports are false.** Only an account closure erased
+the user row. An erasure of an `account` opened any other way removed what the
+data owners hold, left the row as it was and reported `deleted`, outcome
+`complete`:
+
+- `POST /erasures` with `subject_type=account`;
+- `request_erasure("account", ...)`, in-process, as the Function
+  `gdpr.erasure.request` and as the Action `gdpr.erasure.open`. That includes the
+  re-drive that "Upgrade" of 0.10.1 describes, when the row was not erased before;
+- `gdpr_requeue_after_restore`: the restored user row kept its e-mail and could
+  log in.
+
+No migration and no new setting. **These calls behave differently**, for an
+account whose user row still names a person:
+
+| Call | Before | Now |
+|---|---|---|
+| `request_erasure("account", id)`, the Function, the Action | Owners asked; row, login and sessions untouched | **The account is closed at once, without a grace period and without a way back** |
+| `request_erasure(..., source_request=source)` | the same | the same |
+| `gdpr_requeue_after_restore` | the same; exit code 0 | Closed again; exit code 1 when an account is still on file |
+| `POST /erasures` | 202 | **400 `error.400.gdpr.unknown_subject_type`**; a user closes their own account with `POST /user/account/close`, staff uses a DSAR or `initiate_closure` |
+
+For an account whose row is already erased, or that has no row here, they ask the
+data owners again as before.
+
+### Fixed
+
+- The erasures above go through the closure: the user is deactivated, the sessions
+  are revoked, `user.deletion_initiated` and `user.deleted` are emitted, the
+  re-registration hashes are kept, the identity is erased last, and a failure is
+  retried by the worker and becomes stuck like any closure. The returned `state`
+  is what was reached by then: `deleted`, `erasing`, or `queued` while
+  `ACCOUNT_CLOSURE_PROCESSING_ENABLED` is off.
+- The user row is read again at the moment an account erasure completes. A closure
+  whose row was written back while owners were awaited erases it again; if the
+  account is active again it stops for an operator. An erasure without a closure
+  stays open while the row names a person, also with
+  `ALLOW_ERASURE_WITHOUT_RECEIPTS`.
+- An account under a legal hold is refused by these calls: `ValueError`
+  (`legal_hold`), on the endpoint 409 `error.409.gdpr.legal_hold`. They used to
+  ignore the hold. The calls also raise `closure_already_pending` when an open
+  closure is going to erase the account. The Action `gdpr.erasure.open` logs both
+  and drops the message, as it does for an unknown subject type.
+
+### Added
+
+- `manage.py gdpr_audit_account_identity`: read-only list of the account erasures
+  whose user row still names a person.
+
+### Upgrade
+
+Nothing to migrate or configure.
+
+1. **Look for host code that calls `request_erasure("account", ...)`** or emits
+   `gdpr.erasure.open` for an account. It now closes the account for good. Where
+   the person may change their mind, use `initiate_closure`. A client that posts
+   `subject_type=account` to `/erasures` has to use the closure endpoint.
+2. Deploy every gdpr process, workers and consumers included. An older process can
+   still report `deleted` over a row it left alone.
+3. **Find the false reports**:
+
+   ```
+   manage.py gdpr_audit_account_identity
+   ```
+
+   Exit code `0`: nothing is listed; `3`: at least one is. `--json` and
+   `--ids-only` are for scripts; `--limit` (1000) bounds the list, not the counts.
+4. **Decide on each line.** `active=yes` with a `last_login` after the completion
+   means that somebody uses the account today, and the next step closes it at once.
+   For the others, in `manage.py shell`, as in 0.10.1:
+
+   ```python
+   from stapel_gdpr.models import ErasureRequest
+   from stapel_gdpr.orchestrator import gdpr_orchestrator
+
+   for source in ErasureRequest.objects.filter(pk__in=[...]):  # --ids-only
+       try:
+           gdpr_orchestrator.request_erasure(
+               source.subject_type, source.subject_key,
+               workspace_id=source.workspace_id, requested_by=source.requested_by,
+               origin="admin", source_request=source,
+           )
+       except ValueError as reason:  # legal_hold, closure_already_pending
+           print(source.pk, reason)
+   ```
+
+   It erases the identity too. Run the audit again: it lists what is left.
+5. **A restore since the last closures?** Run the audit; it finds the user rows that
+   came back.
+
+An erasure that was open without a closure during the upgrade is listed as well:
+it does not complete until its account is re-driven.
+
+**Rolling back** needs no schema change. 0.10.1 reports falsely again: run the
+audit after returning.
+
+### Known limits
+
+- Only the user table of this service is read. Where the issuer's table is in
+  another project, a report says nothing about it (`gdpr.E021`).
+- `gdpr_requeue_after_restore` finds the erasures that are on record here. When this
+  service's own tables came from the same backup, those completed after the backup
+  are not; see "After a backup restore" in MODULE.md.
+- Reports already written are not changed, and their `outcome` stays `complete`
+  until the account is re-driven. The audit is what tells.
+- What a host's own `PRIMARY_IDENTITY_ERASURE` callable wrote is recognised by the
+  re-registration hashes, which are kept for 24 months. Later, and for an account
+  that had neither e-mail nor phone, a user name it left is taken for an identity:
+  the audit lists the account, and a re-drive runs the callable again and fails if
+  that changes nothing.
+
 ## [0.10.1] — 2026-12-24
 
 patch: an account erasure is complete only when every service that keeps a copy

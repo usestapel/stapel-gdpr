@@ -196,3 +196,33 @@ def test_two_workers_mark_a_closure_stuck_once(settings, user, providers):  # no
     closure.refresh_from_db()
     assert closure.is_erasure_stuck
     assert len(STUCK) == 1
+
+
+def test_two_requests_for_one_account_open_one_closure(user, slow):
+    """Both see an account on file; the second must not close it again."""
+    refused = []
+
+    def ask():
+        try:
+            gdpr_orchestrator.request_erasure("account", str(user.pk), origin="admin")
+        except ValueError as exc:
+            refused.append(str(exc))
+
+    _run_together(ask, ask)
+    assert AccountClosureRequest.objects.count() == 1
+    assert AccountClosureRequest.objects.get().status == AccountClosureRequest.STATUS_DELETED
+    assert [p.deleted for p in slow] == [1, 1]
+    assert refused == ["closure_already_pending"]
+
+
+def test_one_key_delivered_twice_at_once_is_one_account_erasure(user, slow):
+    opened = []
+
+    def ask():
+        opened.append(gdpr_orchestrator.request_erasure(
+            "account", str(user.pk), idempotency_key="k",
+        ).pk)
+
+    _run_together(ask, ask)
+    assert len(opened) == 2 and len(set(opened)) == 1
+    assert AccountClosureRequest.objects.count() == 1

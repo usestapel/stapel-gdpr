@@ -65,8 +65,9 @@ class TestAGuestSessionReachingTheErasureViews:
         closure opens carries the guest's pk — so the guest has to be able to
         watch it. Shutting guests out of this view would break that.
         """
-        erasure = gdpr_orchestrator.request_erasure(
-            "account", str(guest.pk), requested_by=guest.pk,
+        # Only the row: erasing the account for real also ends its access.
+        erasure = ErasureRequest.objects.create(
+            subject_type="account", subject_key=str(guest.pk), requested_by=guest.pk,
         )
         resp = guest_client.get(STATUS_URL.format(pk=erasure.pk))
         assert resp.status_code == 200

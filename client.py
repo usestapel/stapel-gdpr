@@ -75,7 +75,13 @@ def request_erasure(
     daily sweep, an at-least-once redelivery): the same key returns the
     request that already exists instead of a second erasure of one subject.
 
-    Raises ``ValueError`` for an unknown ``subject_type`` in-process; over a
+    An ``account`` whose user row still identifies a person is CLOSED by this
+    call, at once and without a grace period: deactivated, its sessions revoked,
+    its identity erased. Use the closure endpoints when the person may change
+    their mind.
+
+    Raises ``ValueError`` for an unknown ``subject_type`` in-process, and for an
+    account under a legal hold or with an open closure; over a
     transport the same refusal arrives wrapped as
     ``stapel_core.comm.FunctionCallError``, because that is what a Function
     failure is on the wire.

@@ -33,8 +33,10 @@ Four things close that, and they are separate on purpose:
 from __future__ import annotations
 
 import logging
+import re
 
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 
 from stapel_core.gdpr import identity as _core_identity
 
@@ -76,10 +78,12 @@ __all__ = [
     "SESSIONS_REVOKED_ACTION",
     "access_state",
     "erase_identity",
+    "identity_left",
     "is_access_denied",
     "issuer_confirmed",
     "issuer_location",
     "is_user_active",
+    "is_user_on_file",
     "revoke_sessions",
     "set_active",
 ]
@@ -272,12 +276,79 @@ _IDENTITY_FIELDS = _core_identity.IDENTITY_FIELDS
 _IDENTIFYING_FIELDS = _core_identity.IDENTIFYING_FIELDS
 
 
+#: What stapel-core's anonymizer writes, field by field and in full: a person can
+#: choose a user name that merely starts with the prefix.
+_TOMBSTONES = {
+    "username": re.compile(rf"{re.escape(_core_identity.TOMBSTONE_PREFIX)}[0-9a-f]{{32}}"),
+    "email": re.compile(
+        rf"{re.escape(_core_identity.TOMBSTONE_PREFIX)}[0-9a-f]{{32}}"
+        rf"{re.escape(_core_identity.TOMBSTONE_EMAIL_SUFFIX)}"
+    ),
+}
+
+
 def _identity_snapshot(user) -> dict:
+    """The identifying fields of *user* that hold neither nothing nor a tombstone."""
+    held = {name: getattr(user, name, None) for name in _IDENTIFYING_FIELDS}
     return {
-        name: getattr(user, name, None)
-        for name in _IDENTIFYING_FIELDS
-        if getattr(user, name, None)
+        name: value for name, value in held.items()
+        if value and not (name in _TOMBSTONES and _TOMBSTONES[name].fullmatch(str(value)))
     }
+
+
+def _find_user(user_id):
+    """The user row, or None. A key that cannot be a user id has no row."""
+    try:
+        return get_user_model().objects.filter(pk=user_id).first()
+    except (ValueError, ValidationError):
+        return None
+
+
+def is_user_on_file(user_id) -> bool:
+    """Does this service's user table still name the person behind *user_id*?"""
+    user = _find_user(user_id)
+    return user is not None and bool(identity_left(user))
+
+
+def identity_left(user) -> list[str]:
+    """Names of the fields of the *user* row that still identify a person.
+
+    The measurement :func:`erase_identity` verifies itself with, for a row whose
+    earlier values are not at hand. Empty: the row was erased.
+    """
+    left = _identity_snapshot(user)
+    if left and _is_host_placeholder(user):
+        return []
+    return list(left)
+
+
+def uses_host_strategy() -> bool:
+    """Is ``PRIMARY_IDENTITY_ERASURE`` a callable of the host?"""
+    strategy = str(gdpr_settings.PRIMARY_IDENTITY_ERASURE or IDENTITY_ANONYMIZE)
+    return strategy not in (IDENTITY_ANONYMIZE, IDENTITY_DELETE)
+
+
+def _is_host_placeholder(user) -> bool:
+    """Are the values on *user* what a host's own strategy wrote?
+
+    Their shape is unknown here. What proves it: a closure erased this row and
+    verified it, the row is still deactivated, and its e-mail and phone are not
+    the ones remembered from before that erasure.
+    """
+    from .models import AccountClosureRequest, ReRegistrationHash
+    from .reregistration import is_reregistration
+
+    return (
+        uses_host_strategy()
+        and not user.is_active
+        and AccountClosureRequest.objects.filter(
+            user_id=user.pk, identity_erased_at__isnull=False,
+        ).exists()
+        and ReRegistrationHash.objects.filter(user_id_was=str(user.pk)).exists()
+        and not is_reregistration(
+            email=getattr(user, "email", None), phone=getattr(user, "phone", None),
+        )
+    )
 
 
 def _anonymize_identity(user) -> None:
