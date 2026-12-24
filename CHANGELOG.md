@@ -55,16 +55,18 @@ Nothing changes for a deployment that declares every mirror under its own name.
 
 ### What releases a hold
 
-1. The service is a declared owner and its receipt for this request is here; or
-2. `DATA_OWNERS_VERSION` differs from the version the hold was taken under. The
-   request is then judged by the present inventory: a newly declared mirror gets
-   a part and is asked, a service still known and not declared holds it again,
-   and with every declared and listed mirror confirmed it completes; or
-3. the existing waiver `ALLOW_ERASURE_WITHOUT_RECEIPTS`, which completes it as
-   `incomplete`.
+- **A service with a name**: it is a declared owner and its receipt for this
+  request is here. Another `DATA_OWNERS_VERSION` does not release it.
+- **A sender without a name** (a shared name and no service in the event): no
+  receipt can be matched to it, so the hold ends when `DATA_OWNERS_VERSION`
+  differs from the version it was taken under. The request is then judged by the
+  present inventory: a newly declared mirror gets a part and is asked, and with
+  every declared and listed mirror confirmed it completes. A sender that still
+  has no name holds it again.
+- **Either**: the existing waiver `ALLOW_ERASURE_WITHOUT_RECEIPTS`, which
+  completes it as `incomplete`.
 
-A re-drive, a timeout or the passing of time alone never does. A hold for a
-service that did not say its name ends only by 2 or 3. The request is judged when
+A re-drive, a timeout or the passing of time alone never does. The request is judged when
 a receipt arrives, when the worker retries the closure, on a re-drive, and, when
 it has no closure and no open part, by the hourly sweep.
 
@@ -116,8 +118,14 @@ undeclared mirror), not on a live deployment.
    - a request without a closure goes on with the hourly sweep. If it has timed
      out with owners that never answered, it needs `gdpr_redrive_timeouts`.
 
-   A re-drive asks again; it does not release a hold while the inventory has the
-   same version.
+   A re-drive asks again; it does not release a hold.
+
+   **A named service that is gone for good** never answers, and removing it from
+   the settings does not release the erasures it holds. The waiver is the only
+   way out: with `ALLOW_ERASURE_WITHOUT_RECEIPTS` on, a held erasure completes
+   when it is judged next, a timed-out one after `gdpr_redrive_timeouts`, and
+   both report `incomplete`. The setting applies to every erasure that is judged
+   while it is on, not only to these: switch it off again right after.
 9. **Review the erasures already completed**; they are not changed, and their
    `outcome` stays as it was. With the inventory corrected:
 
@@ -125,9 +133,12 @@ undeclared mirror), not on a live deployment.
    manage.py gdpr_audit_mirror_receipts
    ```
 
-   The main list (exit code 3) has the erasures that completed while the missing
+   Exit codes: `0` nothing is listed; `3` the main list has entries; `4` only the
+   section with an unknown arrival has.
+
+   The main list has the erasures that completed while the missing
    service was known here, and those closed under a shared name. A second section
-   (exit code 4 when only it has entries) has those for which nothing says whether
+   has those for which nothing says whether
    the service kept copies at the time: **a mirror that 0.10.0 did not wait for is
    normally there, so read it.** Erasures that completed before the service first
    answered here are only counted. A service that joined the fleet later cannot
@@ -182,9 +193,8 @@ answers the next probe under the shared name and holds erasures again.
   probe nor sends a receipt cannot be known here: this service does not see other
   services' settings or tables. That includes stapel-core before 0.79.0, which has
   no mirror eraser. `IDENTITY_MIRRORS` is as complete as the host makes it.
-- An alive answer older than `OWNER_ALIVE_MAX_AGE_HOURS` holds no new erasure. A
-  mirror that was switched off with its database kept is forgotten after that,
-  and a changed `DATA_OWNERS_VERSION` then also ends the holds it left.
+- An alive answer older than `OWNER_ALIVE_MAX_AGE_HOURS` holds no new erasure: a
+  mirror that was switched off with its database kept is forgotten after that.
 - `DATA_OWNERS_VERSION` is the only sign of a corrected inventory. Changed
   settings under the same version do not end the hold of an unnamed service.
 - Two services with the same `STAPEL_SERVICE_NAME` cannot be told apart. The

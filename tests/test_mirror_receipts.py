@@ -518,16 +518,57 @@ class TestHold:
         ErasureRequest.objects.update(requested_at=timezone.now() - timedelta(hours=60))
         assert _receipt(_fresh(erasure), "auth").state == ERASING
 
-    def test_another_version_does_not_excuse_a_mirror_still_known(self, settings):
+    @pytest.fixture
+    def held_by_profiles(self, settings):
+        """``profiles`` answered the probe once and has been silent for 49 hours."""
         _inventory(settings, "auth")
         _run("profiles")
         gdpr_orchestrator.probe_data_owners()
         FLEET.clear()
         erasure = _receipt(_erase(), "auth")
+        DataOwnerHealth.objects.update(last_alive_at=timezone.now() - timedelta(hours=49))
+        return erasure
+
+    def test_another_version_does_not_release_a_named_mirror(self, settings, held_by_profiles):
         _inventory(settings, "auth", "billing", version="mirror-2")
         sweep_deletion_deadlines()
+        assert _fresh(held_by_profiles).state == ERASING
+        assert held_by_profiles.mirror_holds.get().service == "profiles"
+        assert held_by_profiles.mirror_problems[0].endswith(f": {BARE}:profiles")
+
+        _inventory(settings, "auth", f"{BARE}:profiles", version="mirror-3")
+        assert _receipt(held_by_profiles, f"{BARE}:profiles").state == DELETED
+        assert held_by_profiles.outcome == ErasureRequest.OUTCOME_COMPLETE
+
+    def test_a_listed_service_taken_off_the_list_still_holds(self, settings):
+        _inventory(settings, "auth", IDENTITY_MIRRORS=["profiles"])
+        erasure = _receipt(_erase(), "auth")
+        _inventory(settings, "auth", version="mirror-2")
+        sweep_deletion_deadlines()
         assert _fresh(erasure).state == ERASING
-        assert erasure.mirror_holds.get().registry_version == "mirror-2"
+
+    def test_its_receipt_counts_only_once_it_is_declared(self, settings, held_by_profiles):
+        _receipt(held_by_profiles, f"{BARE}:profiles")
+        _inventory(settings, "auth", version="mirror-2")
+        sweep_deletion_deadlines()
+        assert _fresh(held_by_profiles).state == ERASING
+        _inventory(settings, "auth", f"{BARE}:profiles", version="mirror-3")
+        sweep_deletion_deadlines()
+        assert _fresh(held_by_profiles).state == DELETED
+
+    @pytest.mark.parametrize("timed_out", [False, True])
+    def test_a_mirror_gone_for_good_is_left_to_the_waiver(
+        self, settings, held_by_profiles, timed_out,
+    ):
+        _inventory(settings, "auth", version="mirror-2", ALLOW_ERASURE_WITHOUT_RECEIPTS=True)
+        if timed_out:
+            ErasureRequest.objects.update(state=ErasureRequest.STATE_TIMEOUT)
+            _redrive()
+        else:
+            sweep_deletion_deadlines()
+        assert _fresh(held_by_profiles).state == DELETED
+        assert held_by_profiles.completeness_waived is True
+        assert held_by_profiles.outcome == ErasureRequest.OUTCOME_INCOMPLETE
 
     def test_the_waiver_still_says_incomplete(self, settings):
         _inventory(settings, "auth", ALLOW_ERASURE_WITHOUT_RECEIPTS=True)

@@ -141,10 +141,13 @@ arrives after completion turns the `outcome` to `incomplete`. **A mirror that is
 in none of these is unknown here**: this service cannot read other services'
 settings or tables.
 
-A hold ends when the service is a declared owner and its receipt is here, or when
-`DATA_OWNERS_VERSION` differs from the one it was taken under. In the second case
-the request is judged by the present inventory, which may hold it again. Neither
-time, nor a timeout, nor a re-drive ends one. So correct `DATA_OWNERS` **and**
+The hold of a named service ends when it is a declared owner and its receipt is
+here. A sender without a name cannot be matched to a receipt: its hold ends when
+`DATA_OWNERS_VERSION` differs from the one it was taken under, and the request is
+judged by the present inventory, which may hold it again. Neither time, nor a
+timeout, nor a re-drive ends one. A named service that is gone for good is left to
+the waiver `ALLOW_ERASURE_WITHOUT_RECEIPTS`, which reports `incomplete`;
+`DATA_OWNERS_OPT_OUT` does not cover it. So correct `DATA_OWNERS` **and**
 change the version; open erasures then go on by themselves: the service gets a
 part and is asked, and a receipt it already sent counts. A closure that is
 already stuck needs `--redrive`.
@@ -152,6 +155,8 @@ already stuck needs `--redrive`.
 `manage.py gdpr_audit_mirror_receipts` (read-only) lists completed account
 erasures without a receipt from every known mirror. Those that completed before
 the mirror first answered here are only counted (`--include-before-arrival`).
+Exit codes: `0` nothing listed; `3` the main list has entries; `4` only the
+section with an unknown arrival has.
 
 Three ways to participate, all fork-free:
 

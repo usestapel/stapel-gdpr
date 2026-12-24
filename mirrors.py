@@ -218,18 +218,19 @@ def hold(request, registry: RegistryReport, services: dict[str, str]) -> None:
 def refresh_holds(request, registry: RegistryReport) -> None:
     """Release the holds that are over and take the ones that are due.
 
-    The caller holds the request's row lock. A hold ends in two ways: the
-    service is a declared owner and its receipt is here, or
-    ``DATA_OWNERS_VERSION`` is another than the one the hold was taken under.
-    In the second case the request is judged by the present inventory, which may
-    hold it again. Nothing else ends one, in particular neither time nor asking
-    again.
+    The caller holds the request's row lock. The hold of a service with a name
+    ends when it is a declared owner and its receipt is here. No receipt can be
+    attributed to a sender without a name, so that hold ends when
+    ``DATA_OWNERS_VERSION`` is another than the one it was taken under; the
+    request is then judged by the present inventory, which may hold it again.
+    Nothing else ends one, in particular neither time nor asking again.
     """
     held = list(request.mirror_holds.all())
     if held:
         proven = covered_services(registry) & confirmed_services(request)
         over = [h for h in held
-                if h.service in proven or h.registry_version != registry.version]
+                if h.service in proven
+                or not h.service and h.registry_version != registry.version]
         for ended in over:
             logger.info(
                 "GDPR erasure hold released [correlation=%s owner=%s reason=%s version=%s -> %s]",

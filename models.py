@@ -613,7 +613,8 @@ class MirrorHold(models.Model):
     service          = models.CharField(max_length=128, blank=True, default='')
     #: How it became known.
     reason           = models.CharField(max_length=20, choices=REASON_CHOICES)
-    #: ``DATA_OWNERS_VERSION`` the hold was taken under.
+    #: ``DATA_OWNERS_VERSION`` the hold was taken under. Another version ends
+    #: the hold only when the service is empty.
     registry_version = models.CharField(max_length=64, blank=True, default='')
     held_at          = models.DateTimeField(default=timezone.now)
 

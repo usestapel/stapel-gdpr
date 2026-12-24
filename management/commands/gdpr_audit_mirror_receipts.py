@@ -36,8 +36,8 @@ When a service became known decides where a request goes:
 ``--ids-only`` prints the ids of the main list, then of the second section, and
 the counts on stderr.
 
-Exit codes: 3 — the main list is not empty; 4 — it is empty, but there are
-requests with an unknown arrival; 0 — neither.
+Exit codes: 0 — nothing is listed; 3 — the main list has entries; 4 — only the
+section with an unknown arrival has. Erasures before an arrival do not count.
 """
 from collections import defaultdict
 
@@ -58,9 +58,9 @@ class Command(BaseCommand):
         'Read-only: list completed account erasures without a receipt from '
         'every service that keeps identity copies. Erasures that completed '
         'before such a service first answered here are only counted; where that '
-        'time is not known they are listed in a section of their own. Exit 3: '
-        'the main list is not empty; 4: only the unknown section is not; 0: '
-        'neither.'
+        'time is not known they are listed in a section of their own. Exit '
+        'codes: 0 nothing is listed; 3 the main list has entries; 4 only the '
+        'section with an unknown arrival has.'
     )
 
     def add_arguments(self, parser):
