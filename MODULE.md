@@ -209,16 +209,21 @@ request waits in `queued`.
 only one way: a recent one shows that the account is used, an old or empty one
 shows nothing, because it is stamped on sign-in and not when a token is refreshed.
 
-**A guest** here is a row with `is_anonymous`, no e-mail, no phone and the user name
-`create_anonymous_user` gave it. It names nobody: it keeps its session and can read
-its own erasure. With an e-mail, a phone or another user name it is an account.
+**A guest** here is a row with `is_anonymous`, the user name `create_anonymous_user`
+gave it, and nothing in the other fields of stapel-core's `IDENTITY_FIELDS`. It
+names nobody: it keeps its session and can read its own erasure. With an e-mail, a
+phone, another user name, or for example a first name or an avatar it is an account.
+
+Superusers get no extra protection: `close_active_account` and `--yes` close them
+like anybody else.
 
 An account erasure completes only when the user row, **read at that moment**,
 holds nothing in e-mail, phone and user name but the tombstone, or exactly what
 its closure left there. The closure records that as keyed hashes
 (`identity_placeholder`), so it also works for a host's own
 `PRIMARY_IDENTITY_ERASURE` callable. Such a callable must not leave any of the
-earlier values in any of the three fields; if it does, its changes are rolled back
+earlier values in any of the three fields, in whatever spelling (case, spaces, the
+format of a phone number); if it does, its changes are rolled back
 and the attempt fails. While the row holds the erasure open, its outcome is
 `incomplete` and `identity_problem` names the fields.
 `ALLOW_ERASURE_WITHOUT_RECEIPTS` does not waive this. An erasure without a closure
@@ -263,6 +268,11 @@ consumers run.
   `last_login` of each, and goes on only with `--yes`. If the system has already
   served traffic, look for accounts in use first; `last_login` alone does not
   tell.
+- **`--yes` closes all of them for good, also a live account the restore did not
+  bring back**: a guest that was erased and signed up later on the same row looks
+  the same as a restored one, here and in `gdpr_audit_account_identity`. If one is
+  in the list, do not pass `--yes`: re-drive the others by hand with
+  `source_request` and `close_active_account=True`.
 - **Repeat it until it exits 0.** Every run reads the user rows, whether or not it
   re-queued something. Run it again when a table was restored later. A re-opened
   erasure that has completed meanwhile is asked for once more; nothing is erased

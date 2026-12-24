@@ -819,8 +819,8 @@ class ErasureRequestView(GDPRAPIView):
             "still identifies a person is refused with "
             "`error.400.gdpr.unknown_subject_type`: it is erased by closing it "
             "(`POST /user/account/close`). One that is already erased, and a "
-            "guest without e-mail and phone, is accepted, and the data owners "
-            "are asked."
+            "guest whose identity fields are all empty, is accepted, and the "
+            "data owners are asked."
         ),
         request=inline_serializer(
             name="GDPRErasureRequest",

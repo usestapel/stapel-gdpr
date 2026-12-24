@@ -2,8 +2,9 @@
 
 ## [Unreleased]
 
-patch: an account erasure is not reported `deleted` while the user row still
-holds an e-mail, phone or user name.
+patch, with **a migration, a new argument (`close_active_account`) and new refusals**:
+an account erasure is not reported `deleted` while the user row still holds an
+e-mail, phone or user name.
 
 **Up to 0.10.1 some of these reports are false.** Only an account closure erased
 the user row. An erasure of an `account` opened any other way removed what the
@@ -34,9 +35,10 @@ or `initiate_closure`.
 
 For an account whose row is already erased, or that has no row here, the calls ask
 the data owners again as before. The same goes for a **guest**: a row with
-`is_anonymous`, no e-mail, no phone and the user name it was created with names
-nobody. Its owners are asked, its session goes on, and it can read the report. A
-guest row with an e-mail, a phone or a chosen name is an account.
+`is_anonymous`, the user name it was created with and every other field of
+stapel-core's `IDENTITY_FIELDS` empty names nobody. Its owners are asked, its
+session goes on, and it can read the report. A guest row with an e-mail, a phone, a
+chosen name, or for example a first name, a bio or an avatar is an account.
 
 ### Fixed
 
@@ -55,8 +57,9 @@ guest row with an e-mail, a phone or a chosen name is an account.
 - What an erasure leaves in the e-mail, phone and user name is recorded on the
   closure as keyed hashes. A row that holds anything else later is not erased,
   also when it is an older address of the same person.
-- The result of a host's callable is checked across fields and without regard to
-  case: an e-mail moved into the user name has not been erased.
+- The result of a host's callable is checked across fields and spellings: an e-mail
+  moved into the user name, or a phone number in another format, has not been
+  erased.
 - An erasure that the user row holds open has the outcome `incomplete`, and
   `identity_problem` names the fields.
 - An account under a legal hold is refused by these calls: `ValueError`
@@ -100,8 +103,10 @@ guest row with an e-mail, a phone or a chosen name is an account.
    `close_active_account=True`; send it over comm only to a gdpr service on this
    release, an earlier one refuses the key. An inactive account is closed for good
    without the argument.
-2. Run the migration and deploy every gdpr process, workers and consumers included.
-   An older process can still report `deleted` over a row it left alone.
+2. **Run `migrate` before any process starts on the new code**: without the column
+   it fails with `ProgrammingError`. 0.10.1 runs with the column in place. Then
+   deploy every gdpr process, workers and consumers included. An older process can
+   still report `deleted` over a row it left alone.
 3. **Find the false reports**:
 
    ```
@@ -115,9 +120,14 @@ guest row with an e-mail, a phone or a chosen name is an account.
    does **not** mean that nobody does: it is stamped on sign-in, not when a token
    is refreshed, so a session can be in use for months without it.
 5. Re-drive those that have to go, in `manage.py shell`. This replaces the snippet
-   of 0.10.1, which now refuses an active account:
+   of 0.10.1, which now refuses an active account. Take the ids from a **fresh**
+   audit (`--ids-only`) before every run, also when you run it first without the
+   flag and then with it: a request can be re-driven once, and what is still on
+   file afterwards is listed under a new id.
 
    ```python
+   from django.db import IntegrityError
+
    from stapel_gdpr.models import ErasureRequest
    from stapel_gdpr.orchestrator import gdpr_orchestrator
 
@@ -131,6 +141,8 @@ guest row with an e-mail, a phone or a chosen name is an account.
            )
        except ValueError as reason:  # account_active, legal_hold, closure_already_pending
            print(source.pk, reason)
+       except IntegrityError:
+           print(source.pk, "was re-driven before: run the audit again")
    ```
 
    It erases the identity too, and cannot be undone. Run the audit again: it lists
@@ -160,8 +172,18 @@ again: run the audit after returning.
   one (`old+jane@...`) is taken for a placeholder.
 - Accounts such a callable erased before this release have no record of what it
   left. The audit counts them as "cannot be judged" when they are inactive and
-  hold no remembered e-mail or phone. A re-drive runs the callable again, over a
-  tombstone, and records the result.
+  hold no e-mail or phone that was remembered for re-registration before an
+  erasure. Hashes stored after the identity of their account was erased are of the
+  placeholder and do not count; stapel-auth stores such. A re-drive runs the
+  callable again, over a tombstone, and records the result. An inactive account
+  without a recorded time of the erasure (`identity_erased_at`) is listed as a
+  false report.
+- **A guest that was erased and signed up later on the same row** is listed by the
+  audit as a false report: nothing on record tells the two apart.
+  `gdpr_requeue_after_restore --yes` **would close that live account** when the
+  erasure is in its window. Look at the list before you pass `--yes` or
+  `close_active_account=True`.
+- Superusers get no extra protection from either flag.
 - The recorded hashes depend on `REREG_SALT`, or `SECRET_KEY` without it. After a
   change the accounts that a host's callable erased are listed again.
 

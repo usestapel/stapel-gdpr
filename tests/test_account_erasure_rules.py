@@ -12,6 +12,7 @@ from django.core.management.base import CommandError
 from django.utils import timezone
 
 from stapel_core.comm import FunctionCallError, call, emit
+from stapel_core.gdpr.identity import IDENTITY_FIELDS
 
 from stapel_gdpr import client, lifecycle
 from stapel_gdpr.models import (
@@ -22,6 +23,7 @@ from stapel_gdpr.models import (
     ReRegistrationHash,
 )
 from stapel_gdpr.orchestrator import gdpr_orchestrator
+from stapel_gdpr.reregistration import store_hashes
 from stapel_gdpr.tasks import process_expired_grace_periods, sweep_deletion_deadlines
 from tests.test_account_identity_erasure import (  # noqa: F401 - fixtures and helpers
     ANSWERING,
@@ -82,6 +84,28 @@ def changes_the_case(user):
 
 def moves_the_email(user):
     user.username, user.email, user.phone = user.email, None, None
+    user.save()
+
+
+def forgets_the_phone(user):
+    user.username, user.email = f"gone-{user.pk.hex[:12]}", None
+    user.save()  # stapel-core rewrites the number as E.164
+
+
+def moves_the_phone(user):
+    user.username, user.email, user.phone = user.phone.lstrip("+"), None, None
+    user.save()
+
+
+def tidies_the_email(user):
+    user.username, user.phone = f"gone-{user.pk.hex[:12]}", None
+    user.email = user.email.strip().lower()
+    user.save()
+
+
+def one_address_for_all(user):
+    user.username, user.phone = f"gone-{user.pk.hex[:12]}", None
+    user.email = "erased@example.org"
     user.save()
 
 
@@ -167,6 +191,33 @@ class TestHostStrategies:
         assert _is_on_file(person)  # rolled back, so it can be tried again
         assert report.closure.erasure_last_error.startswith("primary_identity:")
 
+    @pytest.mark.parametrize("stored", [
+        "+12025550147", "+1 202-555-0147", "+1 (202) 555-0147", "+44 (0)2079460018",
+    ])
+    @pytest.mark.parametrize("strategy, field", [
+        (forgets_the_phone, "phone"), (moves_the_phone, "username"),
+    ])
+    def test_a_phone_in_another_format_is_the_same_phone(
+        self, settings, person, stored, strategy, field,  # noqa: F811
+    ):
+        _use(settings, strategy)
+        _set(person, phone=stored)  # an import, or a row older than the format
+        request_erasure("account", str(person.pk))
+        (report,) = _reports(person)
+        assert (report.state, report.outcome) == (ErasureRequest.STATE_ERASING, INCOMPLETE)
+        assert _row(person).phone == stored
+        with pytest.raises(RuntimeError, match=f"still carries {field}"):
+            lifecycle.erase_identity(person.pk)
+
+    def test_an_email_in_another_spelling_is_the_same_email(self, settings, person):  # noqa: F811
+        _use(settings, tidies_the_email)
+        _set(person, email=" Jane.Doe@Example.COM ")
+        request_erasure("account", str(person.pk))
+        (report,) = _reports(person)
+        assert (report.state, report.outcome) == (ErasureRequest.STATE_ERASING, INCOMPLETE)
+        with pytest.raises(RuntimeError, match="still carries email"):
+            lifecycle.erase_identity(person.pk)
+
     def test_the_status_says_why(self, settings, person, authed_client, user):  # noqa: F811
         _use(settings, leaves_the_username)
         result = request_erasure("account", str(person.pk), requested_by=str(user.pk))
@@ -212,6 +263,59 @@ class TestHostStrategies:
         assert AccountClosureRequest.objects.filter(identity_placeholder__isnull=False).count() == 1
         code, out, _ = _audit()
         assert code == 0 and "cannot be judged" not in out
+
+    def _closed_by_0_10_1(self, account):
+        """The rows that 0.10.1 with stapel-auth leaves, built here directly.
+
+        No record of the placeholder, and a hash of it: stapel-auth's owner reads
+        the row once more on ``user.deleted``.
+        """
+        _close(account)
+        AccountClosureRequest.objects.filter(user_id=account.pk).update(identity_placeholder=None)
+        store_hashes(account.pk, email=_row(account).email, phone=_row(account).phone)
+
+    @pytest.mark.parametrize("strategy", [same_every_time, one_address_for_all])
+    def test_a_remembered_placeholder_is_no_person(self, settings, person, user, strategy):  # noqa: F811
+        _use(settings, strategy)
+        self._closed_by_0_10_1(user)
+        self._closed_by_0_10_1(person)
+        hashes = ReRegistrationHash.objects.filter(hash_type="email").count()
+        assert hashes == (4 if strategy is same_every_time else 3)
+        code, out, _ = _audit()
+        assert code == 0 and "cannot be judged: 2" in out
+
+        request_erasure("account", str(person.pk))
+        report = _reports(person)[-1]
+        assert (report.state, report.outcome) == (DELETED, COMPLETE)
+        assert report.closure.erasure_last_error == ""
+        code, out, _ = _audit()
+        assert code == 0 and "cannot be judged: 1" in out
+
+    def test_a_remembered_address_still_is_one(self, settings, person):  # noqa: F811
+        _use(settings, same_every_time)
+        self._closed_by_0_10_1(person)
+        _restore(person)
+        _set(person, is_active=False)
+        assert lifecycle.identity_left(_row(person)) == ["email", "phone", "username"]
+        assert _audit()[0] == 3
+
+    def test_an_address_of_a_later_closure_is_one(self, settings, person):  # noqa: F811
+        """Restored, changed and closed again: remembered after the first erasure."""
+        _use(settings, same_every_time)
+        self._closed_by_0_10_1(person)
+        _restore(person)
+        _set(person, email="second@example.com")
+        self._closed_by_0_10_1(person)
+        assert lifecycle.identity_left(_row(person)) == []
+        _set(person, email="second@example.com")
+        assert "email" in lifecycle.identity_left(_row(person))
+
+    def test_without_the_time_of_the_erasure_it_is_listed(self, settings, person):  # noqa: F811
+        _use(settings, same_every_time)
+        self._closed_by_0_10_1(person)
+        AccountClosureRequest.objects.update(identity_erased_at=None)
+        assert lifecycle.identity_left(_row(person)) == ["email", "username"]
+        assert _audit()[0] == 3
 
     def test_the_strategy_sees_the_values_it_has_to_erase(self, settings, person):  # noqa: F811
         """Also those of an account with nothing but a user name."""
@@ -460,6 +564,24 @@ class TestGuests:
         request_erasure("account", str(guest.pk))
         assert _reports(guest)[0].closure.status == AccountClosureRequest.STATUS_DELETED
         assert lifecycle.unerased_fields(guest.pk) == []
+
+    @pytest.mark.parametrize("field", [f for f in IDENTITY_FIELDS if f != "username"])
+    def test_any_identity_field_makes_it_an_account(self, guest, field):
+        _set(guest, **{field: {
+            "email": "guest@example.com", "avatar": "https://example.com/a.png",
+            "last_login_ip": "192.0.2.1",
+        }.get(field, "Jane")})
+        assert _post(guest).status_code == 400
+        with pytest.raises(ValueError, match="account_active"):
+            gdpr_orchestrator.request_erasure("account", str(guest.pk))
+        assert _row(guest).is_active and not _reports(guest)
+
+        request_erasure("account", str(guest.pk))
+        (report,) = _reports(guest)
+        assert (report.state, report.outcome) == (DELETED, COMPLETE)
+        assert report.closure.status == AccountClosureRequest.STATUS_DELETED
+        assert not _row(guest).is_active
+        assert field == "email" or not getattr(_row(guest), field)
 
     def test_a_registered_account_with_such_a_name_is_no_guest(self, person):  # noqa: F811
         _set(person, username="anon_0123abcd", email=None, phone=None)

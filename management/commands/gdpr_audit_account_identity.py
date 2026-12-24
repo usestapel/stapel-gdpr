@@ -23,8 +23,9 @@ At most ``--limit`` erasures are listed (default 1000, ``0`` for all); the
 counts always cover everything. Only the user table of THIS service is read.
 
 Accounts erased by a host's own ``PRIMARY_IDENTITY_ERASURE`` before 0.10.2 whose
-rows cannot be judged are counted, not listed. A guest without e-mail and phone
-is not a person here.
+rows cannot be judged are counted, not listed. A guest whose identity fields are
+all empty is not a person here. One that was erased as a guest and signed up on
+the same row LATER is listed like a false report; the two cannot be told apart.
 
 Exit codes: 0 — nothing is listed; 3 — at least one is.
 """

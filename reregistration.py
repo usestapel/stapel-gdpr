@@ -139,28 +139,26 @@ def store_hashes(user_id, email: str | None = None, phone: str | None = None) ->
     return written
 
 
-def is_reregistration(email: str | None = None, phone: str | None = None) -> bool:
-    """True if the given email or phone belonged to a previously deleted
-    account (unexpired hash on record). Intended for auth signup flows."""
+def _matching_hashes(email: str | None = None, phone: str | None = None):
+    """The unexpired hashes on record of the given email or phone."""
     from .models import ReRegistrationHash
 
     from django.db.models import Q
 
-    now = timezone.now()
+    match = Q(pk__in=[])
     for hash_type, value in (('email', email), ('phone', phone)):
-        if not value:
-            continue
-        match = (
-            Q(hash_value=compute_hash(hash_type, value),
-              scheme=ReRegistrationHash.SCHEME_HMAC_V1)
-            | Q(hash_value=_legacy_digest(hash_type, value),
-                scheme=ReRegistrationHash.SCHEME_LEGACY)
-        )
-        if ReRegistrationHash.objects.filter(
-            match, hash_type=hash_type, expires_at__gt=now,
-        ).exists():
-            return True
-    return False
+        if value:
+            match |= Q(hash_type=hash_type, scheme=ReRegistrationHash.SCHEME_HMAC_V1,
+                       hash_value=compute_hash(hash_type, value))
+            match |= Q(hash_type=hash_type, scheme=ReRegistrationHash.SCHEME_LEGACY,
+                       hash_value=_legacy_digest(hash_type, value))
+    return ReRegistrationHash.objects.filter(match, expires_at__gt=timezone.now())
+
+
+def is_reregistration(email: str | None = None, phone: str | None = None) -> bool:
+    """True if the given email or phone belonged to a previously deleted
+    account (unexpired hash on record). Intended for auth signup flows."""
+    return _matching_hashes(email, phone).exists()
 
 
 def purge_unverified_hashes(include_legacy: bool = False) -> int:

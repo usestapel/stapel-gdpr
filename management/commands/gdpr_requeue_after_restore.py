@@ -25,6 +25,10 @@ prints which of the accounts are active, with their ``last_login``, and goes on
 only with ``--yes``. An old or empty ``last_login`` does not prove that nobody
 uses the account: it is stamped on sign-in, not when a token is refreshed.
 
+``--yes`` closes ALL the listed accounts for good. Among them can be a live one
+that the restore did not bring back: a guest that was erased and signed up later
+on the same row. Superusers get no extra protection.
+
 Run it BEFORE the restored system serves traffic, and again until it exits 0.
 Every run reads the user rows of all accounts erased since the backup, whether
 or not it re-queued anything for them.
@@ -83,7 +87,9 @@ class Command(BaseCommand):
         parser.add_argument(
             "--yes",
             action="store_true",
-            help="Close the listed accounts although they are active.",
+            help="Close ALL the listed accounts although they are active, for good. "
+                 "That includes a guest that was erased and signed up later on the "
+                 "same row, and superusers: look at the list first.",
         )
         parser.add_argument(
             "--confirm-no-later-erasures",

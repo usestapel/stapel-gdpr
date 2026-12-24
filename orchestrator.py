@@ -1306,8 +1306,8 @@ class GDPROrchestrator:
         closure revokes sessions, keeps the re-registration hashes and erases
         the identity, so this call opens one without a grace period and runs it
         at once; what it could not finish, the worker retries like any closure.
-        When the row is already erased, not in this service, or a guest's
-        without e-mail and phone, the owners are asked without a closure.
+        When the row is already erased, not in this service, or a guest's with
+        every identity field empty, the owners are asked without a closure.
 
         **An active account is refused** (``ValueError('account_active')``)
         unless *close_active_account* is True: somebody may be using it, and

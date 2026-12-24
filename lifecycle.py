@@ -43,7 +43,7 @@ from stapel_core.gdpr import identity as _core_identity
 
 from .conf import gdpr_settings
 from .errors import SessionRevocationUnavailable
-from .reregistration import compute_hash, is_reregistration
+from .reregistration import _matching_hashes, _normalize, compute_hash
 
 logger = logging.getLogger(__name__)
 
@@ -308,10 +308,14 @@ def _identity_snapshot(user) -> dict:
 _GUEST_USERNAME = re.compile(r"anon_[0-9a-f]{8,32}")
 
 
-def _is_guest_name(user) -> bool:
+def _is_plain_guest(user) -> bool:
+    """A guest with the generated name and no other identity field filled."""
     return (
         getattr(user, "is_anonymous", False) is True
         and _GUEST_USERNAME.fullmatch(str(getattr(user, "username", ""))) is not None
+        and not any(
+            getattr(user, name, None) for name in _IDENTITY_FIELDS if name != "username"
+        )
     )
 
 
@@ -366,12 +370,12 @@ def _unerased(user, recorded=None) -> dict:
     """Identifying fields of *user* that nothing shows to be erased.
 
     Erased is: empty, the tombstone of stapel-core, or exactly what a closure
-    left there. The generated name of a guest without e-mail and phone names
-    nobody. *recorded* comes from :func:`recorded_placeholders`; without it this
-    account's are read.
+    left there. A plain guest names nobody; one with any other identity field
+    filled is an account, held by its user name. *recorded* comes from
+    :func:`recorded_placeholders`; without it this account's are read.
     """
     held = _identity_snapshot(user)
-    if not held or (set(held) == {"username"} and _is_guest_name(user)):
+    if not held or _is_plain_guest(user):
         return {}
     if recorded is None:
         recorded = recorded_placeholders([user.pk])
@@ -436,7 +440,9 @@ def _is_unproven_placeholder(user, recorded=None) -> bool:
     """Did a host's own strategy probably write the values on *user*?
 
     Only for an account whose closure recorded nothing (before 0.10.2). It is
-    still deactivated, and its e-mail and phone are not remembered ones.
+    still deactivated, and its e-mail and phone are not remembered ones. Without
+    an ``identity_erased_at`` nothing shows that a strategy ran: not this case,
+    the values count as those of a person.
     """
     from .models import AccountClosureRequest
 
@@ -449,10 +455,32 @@ def _is_unproven_placeholder(user, recorded=None) -> bool:
         and AccountClosureRequest.objects.filter(
             user_id=user.pk, identity_erased_at__isnull=False,
         ).exists()
-        and not is_reregistration(
-            email=getattr(user, "email", None), phone=getattr(user, "phone", None),
-        )
+        and not _is_remembered(user)
     )
+
+
+def _is_remembered(user) -> bool:
+    """Is the e-mail or phone on *user* one that an erased account had?
+
+    A data owner that reads the row on ``user.deleted`` stores hashes of what the
+    erasure left there. Those were made after the identity of their account was
+    erased and before it was closed again, and remember nobody.
+    """
+    from .models import AccountClosureRequest
+
+    def of_a_placeholder(row):
+        try:
+            closure = AccountClosureRequest.objects.filter(
+                user_id=row.user_id_was, initiated_at__lte=row.created_at,
+            ).order_by("-initiated_at").first()
+        except (ValueError, ValidationError):
+            return False  # not a user id
+        erased_at = closure.identity_erased_at if closure else None
+        return erased_at is not None and erased_at < row.created_at
+
+    return any(not of_a_placeholder(row) for row in _matching_hashes(
+        email=getattr(user, "email", None), phone=getattr(user, "phone", None),
+    ))
 
 
 def clear_unproven_placeholder(user_id) -> None:
@@ -504,6 +532,22 @@ def _anonymize_identity(user) -> None:
     _core_identity.anonymize_identity(user)
 
 
+def _spellings(name: str, value) -> set[str]:
+    """Forms of an identifying value that are equal for the same person.
+
+    A phone is compared by its digits, as re-registration hashes it, and also as
+    the user model rewrites it on ``save()``. So is anything without letters in
+    another field: a number moved into the user name is still that number.
+    """
+    text = str(value).strip()
+    forms = {text.casefold()}
+    if name == "phone" or not any(c.isalpha() for c in text):
+        as_stored = getattr(get_user_model(), "normalize_phone", str)
+        for number in (text, as_stored(text)):
+            forms.add(_normalize("phone", number).lstrip("+"))
+    return forms - {""}
+
+
 def erase_identity(user_id) -> str:
     """Erase the primary user row. Returns the strategy that ran.
 
@@ -522,9 +566,9 @@ def erase_identity(user_id) -> str:
       identity model.
 
     Whatever ran, the result is verified: if an earlier value survives in any
-    identifying field, this raises and the row stays as it was. A no-op
-    ``anonymize()`` reporting success is precisely the defect being closed, so
-    success here is measured, not trusted.
+    identifying field, in whatever spelling, this raises and the row stays as it
+    was. A no-op ``anonymize()`` reporting success is precisely the defect being
+    closed, so success here is measured, not trusted.
     """
     User = get_user_model()
     user = User.objects.filter(pk=user_id).first()
@@ -534,7 +578,7 @@ def erase_identity(user_id) -> str:
         return "already_erased"
 
     strategy = str(gdpr_settings.PRIMARY_IDENTITY_ERASURE or IDENTITY_ANONYMIZE)
-    before = {str(value).strip().casefold() for value in _unerased(user).values()}
+    before = set().union(*(_spellings(*item) for item in _unerased(user).items()))
 
     with transaction.atomic():
         if strategy == IDENTITY_ANONYMIZE:
@@ -549,7 +593,7 @@ def erase_identity(user_id) -> str:
         after = User.objects.filter(pk=user_id).first()
         survived = [
             name for name, value in (_identity_snapshot(after) if after else {}).items()
-            if str(value).strip().casefold() in before
+            if _spellings(name, value) & before
         ]
         if survived:
             raise RuntimeError(
