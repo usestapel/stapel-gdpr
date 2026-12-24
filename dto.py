@@ -86,7 +86,7 @@ class ErasureStatusDTO:
         subject_key: The host's id for that subject. Example: 9f1c2d3e
         workspace_id: Workspace the subject belongs to, null when not partitioned. Example: ws-42
         state: One of queued, erasing, deleted, timeout. Example: erasing
-        outcome: What the report may say — pending, complete, or incomplete. Never complete while an owner is unanswered or completeness was waived; incomplete also when an account closure completed while the issuer was not confirmed. Example: incomplete
+        outcome: What the report may say — pending, complete, or incomplete. Never complete while an owner is unanswered or completeness was waived; incomplete also when an account closure completed while the issuer was not confirmed, or when a service that is not a declared data owner answered it. Example: incomplete
         origin: Why this erasure exists. Example: user
         requested_at: ISO datetime the erasure was opened. Example: 2026-08-24T09:00:00Z
         due_at: ISO datetime our own purge SLA expires. Example: 2026-09-23T09:00:00Z
@@ -97,6 +97,7 @@ class ErasureStatusDTO:
         obligations: Per-processor deletion windows. Example: []
         unreceipted_owners: Owners still blocking completion. Example: ["media"]
         unanswered_owners: Owners that never answered — the subset that went silent rather than reporting a failure. Example: ["media"]
+        mirror_problems: Why copies of the user row kept by other services are not all proven erased, naming the services. Example: ["identity_mirror: no receipt from chat"]
     """
     request_id: int
     subject_type: str
@@ -114,6 +115,7 @@ class ErasureStatusDTO:
     obligations: list[SubprocessorObligationDTO] = field(default_factory=list)
     unreceipted_owners: list[str] = field(default_factory=list)
     unanswered_owners: list[str] = field(default_factory=list)
+    mirror_problems: list[str] = field(default_factory=list)
 
 
 @dataclass

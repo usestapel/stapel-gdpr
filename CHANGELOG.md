@@ -1,5 +1,143 @@
 # Changelog
 
+## [Unreleased]
+
+patch: an account erasure is complete only when every service that keeps a copy
+of the user row has confirmed. **Read "Upgrade" if `DATA_OWNERS` lists
+`identity_mirror` or `identity_mirror:users`, or omits a service that mirrors
+users: account erasures there stop completing until the inventory is
+corrected.** One additive, reversible migration (`0009_mirror_receipts`: one new
+table, no backfill).
+
+### Fixed — an erasure could be reported complete while a copy of the user row remained
+
+Services that consume another service's users keep a copy of each user row, with
+its e-mail and phone. stapel-core registers it as the data owner
+`identity_mirror:<service>`.
+
+- **Several services under one owner name.** The part was done on the first
+  receipt, whichever service sent it; a service whose handler had failed was not
+  waited for. Receipts are now counted per service. A shared part is done when
+  each service in the new setting `IDENTITY_MIRRORS` has answered, and stays open
+  while that list is empty. A receipt whose sender cannot be told closes nothing.
+- **A mirroring service that is not a declared owner.** Nothing waited for it and
+  the erasure was reported complete. A service that is known to mirror (listed in
+  `IDENTITY_MIRRORS`, registered in this process, answering the owner probe, or
+  sending a receipt) and is not declared now holds the erasure open. A receipt
+  from such a service after completion makes the `outcome` `incomplete`.
+- A mirror declared while an erasure is open is now waited for by that erasure.
+- An account erasure without a closure, held back by the inventory after its last
+  receipt, is certified by the hourly deadline sweep once the inventory is right.
+
+Nothing changes for a deployment that declares every mirror under its own name.
+
+### Added
+
+- `STAPEL_GDPR["IDENTITY_MIRRORS"]`, default `[]`.
+- Checks: `gdpr.W024` (a mirror owner name that several services share),
+  `gdpr.E025` (a service in `IDENTITY_MIRRORS` without a data owner) and
+  `gdpr.W026` (an undeclared service answers as a mirror; database check).
+- `manage.py gdpr_audit_mirror_receipts`: read-only list of completed account
+  erasures without a receipt from every known mirror. Exit code 3 when it lists
+  any.
+- `mirror_problems` in the erasure status responses and the admin: which services
+  are missing. Model `MirrorReceipt`.
+- `mark_section_erased(sender=...)` and `record_owner_alive(sender=...)`.
+
+### Upgrade
+
+Not rehearsed on a live deployment.
+
+1. **Before upgrading, find the services that mirror users**: every service with
+   `JWT_CREATE_USERS_FROM_TOKEN` on. Each needs stapel-core 0.81.0 or newer and
+   its own `STAPEL_SERVICE_NAME` (or `SERVICE_NAME`). What answered the probe so
+   far, from the gdpr database:
+
+   ```sql
+   SELECT owner, last_alive_at FROM gdpr_dataownerhealth
+    WHERE owner LIKE 'identity\_mirror%' ORDER BY last_alive_at DESC NULLS LAST;
+   ```
+
+   A name there with a recent `last_alive_at` that `DATA_OWNERS` does not list
+   will hold every account erasure after the upgrade.
+2. **Prepare the inventory**: one owner `identity_mirror:<service>` per service
+   instead of a shared name, all of them in `IDENTITY_MIRRORS`, a new
+   `DATA_OWNERS_VERSION`. It can go out with this release or after it. If the
+   services cannot be renamed yet, keep the shared name and list them in
+   `IDENTITY_MIRRORS`; then each must at least set `SERVICE_NAME`. A mirror in
+   `DATA_OWNERS_OPT_OUT` has to be declared too: the opt-out no longer lets an
+   erasure complete without it.
+3. **Set `ACCOUNT_CLOSURE_PROCESSING_ENABLED=false`** on the 0.10.0 processes and
+   restart them, if account erasures are open (`gdpr_stuck_erasures --pending`). A
+   0.10.0 process still closes a shared part on the first receipt.
+4. **Run `migrate` before any process of this release starts**: this release reads
+   the new table on every account erasure; 0.10.0 works with it present.
+   `gdpr.W024` does not stop `check` or `migrate`. `gdpr.E025` does, and can only
+   follow from `IDENTITY_MIRRORS`: declare the owners it names.
+5. **Deploy, gdpr consumers included.** When no 0.10.0 process is left, remove the
+   switch. After the next daily owner probe run `manage.py check --database
+   default`: `gdpr.W026` names mirrors that are still not declared.
+
+**Erasures open during the upgrade** keep their receipts. A shared part that
+0.10.0 had closed is opened again, and its services are asked again after its
+deadline (`OWNER_TIMEOUT_HOURS`); they answer with zero counts if the copy is
+gone. Until the inventory is right the request stays `erasing` or `timeout` and
+`mirror_problems` names the services. Its closure shows
+`identity_mirror:Timeout` or `identity_mirror:<service>:NotDeclared` in
+`erasure_last_error` and becomes stuck after `ERASURE_MAX_ATTEMPTS`. After the
+correction it goes on by itself; a stuck one needs `gdpr_stuck_erasures --redrive
+<closure id>`, a timed-out request without a closure `gdpr_redrive_timeouts`.
+
+**Erasures already completed** are not changed, and their `outcome` stays as it
+was. With the inventory corrected, list them:
+
+```
+manage.py gdpr_audit_mirror_receipts
+```
+
+Read the list first: a service that joined the fleet later is reported missing
+for older erasures too. An erasure is driven again by a new request for the same
+account, in `manage.py shell`:
+
+```python
+from stapel_gdpr.models import ErasureRequest, LegalHold
+from stapel_gdpr.orchestrator import gdpr_orchestrator
+
+for source in ErasureRequest.objects.filter(pk__in=[...]):  # --ids-only
+    if LegalHold.is_held(source.subject_key):
+        continue
+    gdpr_orchestrator.request_erasure(
+        source.subject_type, source.subject_key,
+        workspace_id=source.workspace_id, requested_by=source.requested_by,
+        origin="admin", source_request=source,
+    )
+```
+
+It asks every account owner again; they are idempotent. A second request for the
+same source raises `IntegrityError`. Silent owners: `gdpr_redrive_timeouts`. Once
+the new request completes, the audit no longer lists the account.
+
+**Rolling back** to 0.10.0 needs no schema change. 0.10.0 then completes erasures
+by its own rule again: run the audit after returning. Reversing `0009` deletes
+the per-service receipts. While the table exists, 0.10.0 cannot delete an
+`ErasureRequest` row that has such receipts; this library never deletes them.
+
+### Known limits
+
+- A service that keeps copies, is not declared or listed, and neither answers the
+  probe nor sends a receipt cannot be known here: this service does not see other
+  services' settings or tables. That includes stapel-core before 0.79.0, which has
+  no mirror eraser. `IDENTITY_MIRRORS` is as complete as the host makes it.
+- An alive answer counts for `OWNER_ALIVE_MAX_AGE_HOURS`. A mirror that was
+  switched off with its database kept is forgotten after that.
+- Two services with the same `STAPEL_SERVICE_NAME` cannot be told apart. The
+  shared fallback name is recognised by the app label of *this* project's user
+  model; a service with another user model falls back to another name.
+- A receipt is the service's own statement. stapel-core skips a copy it takes for
+  erased already, which it decides by the user name or the e-mail alone: a copy
+  onto which one of the two was written back is confirmed without being erased,
+  also when it is driven again.
+
 ## [0.10.0] — 2026-12-23
 
 minor: account erasures are retried until they complete or need an operator.

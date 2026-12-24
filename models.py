@@ -446,7 +446,8 @@ class ErasureRequest(models.Model):
         no owner is unanswered, and completeness was not waived through
         ``ALLOW_ERASURE_WITHOUT_RECEIPTS``; TIMEOUT — and a waived DELETED —
         are INCOMPLETE, in that word, wherever the state is published. So is an
-        account whose issuer is not known to be in this project.
+        account whose issuer is not known to be in this project, and one
+        answered by a service that no declared owner stands for.
         """
         if self.state == self.STATE_TIMEOUT:
             return self.OUTCOME_INCOMPLETE
@@ -454,9 +455,19 @@ class ErasureRequest(models.Model):
             return self.OUTCOME_PENDING
         if self.completeness_waived or self.unreceipted_owners:
             return self.OUTCOME_INCOMPLETE
+        if self.mirror_receipts.filter(undeclared=True).exists():
+            return self.OUTCOME_INCOMPLETE
         if self.closure_id is not None and self.closure.issuer_unconfirmed:
             return self.OUTCOME_INCOMPLETE
         return self.OUTCOME_COMPLETE
+
+    @property
+    def mirror_problems(self) -> list[str]:
+        """Why the copies of the user row in other services are not all proven
+        erased. Names the services."""
+        from .mirrors import problems
+
+        return problems(self)
 
     @property
     def fully_erased_by(self):
@@ -546,6 +557,38 @@ class ErasurePart(models.Model):
         if counts:
             self.counts = counts
         self.save(update_fields=['state', 'receipt_id', 'receipt_at', 'counts'])
+
+
+@access.ops
+class MirrorReceipt(models.Model):
+    """One service's receipt for its copy of the user row.
+
+    ``ErasurePart`` holds one receipt per owner name, and one name can stand
+    for several services. Kept for a sender that is unknown or not declared
+    too: such a receipt closes nothing, but it is evidence.
+    """
+
+    #: The erasure this receipt answers.
+    request     = models.ForeignKey(ErasureRequest, on_delete=models.CASCADE, related_name='mirror_receipts')
+    #: The owner name the receipt was sent under.
+    owner       = models.CharField(max_length=128)
+    #: The service that sent it. Empty when neither the owner name nor the
+    #: event says.
+    service     = models.CharField(max_length=128, blank=True, default='')
+    receipt_id  = models.CharField(max_length=128, blank=True, default='')
+    received_at = models.DateTimeField(default=timezone.now)
+    counts      = models.JSONField(default=dict, blank=True)
+    #: True while no declared data owner stands for this service. Such a
+    #: request is not reported complete.
+    undeclared  = models.BooleanField(default=False)
+
+    class Meta:
+        app_label       = 'gdpr'
+        unique_together = [('request', 'owner', 'service')]
+        ordering        = ['owner', 'service']
+
+    def __str__(self):
+        return f'MirrorReceipt({self.owner}, service={self.service or "?"})'
 
 
 @access.ops

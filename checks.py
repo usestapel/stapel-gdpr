@@ -73,6 +73,12 @@ for that sentence to appear.
 * ``gdpr.W018`` — accounts were reported erased without a receipt from a local
   owner that is registered now. It appeared after those erasures, so whatever
   it holds about them was never erased. Database-backed, a count only.
+* ``gdpr.W024`` — ``DATA_OWNERS`` lists an identity mirror under a name that
+  several services share. No single receipt can close that part.
+* ``gdpr.E025`` — ``IDENTITY_MIRRORS`` names a service that no data owner
+  stands for: nobody waits for its copy of the user row.
+* ``gdpr.W026`` — a service that is not a declared data owner answered as an
+  identity mirror. Database-backed.
 
 E009/E010/W011/W012 are the 2026-09-07 fleet incident, found only by an
 external audit: a host listing ``"profiles"``/``"cdn"`` (the app labels;
@@ -105,7 +111,9 @@ __all__ = [
     "check_erased_without_local_owner",
     "check_closure_processing_enabled",
     "check_export_storage",
+    "check_identity_mirrors",
     "check_issuer_location",
+    "check_undeclared_mirror_answers",
     "check_requested_notification_types",
     "check_reregistration_hashes",
     "register_checks",
@@ -961,6 +969,101 @@ def check_erased_without_local_owner(app_configs=None, databases=None, **kwargs)
     ]
 
 
+def check_identity_mirrors(app_configs=None, **kwargs):
+    """``gdpr.W024`` / ``gdpr.E025`` — the inventory of identity copies.
+
+    W024 is a warning although only configuration is wrong: an existing host
+    must be able to start and migrate this release, and the state is safe
+    meanwhile (the part stays open, nothing is reported complete). E025 can
+    only follow from a setting that is new here.
+    """
+    from . import mirrors
+
+    report = data_owner_report()
+    if report.unconfigured:
+        return []  # gdpr.E001 already says the louder thing.
+
+    problems = []
+    listed = mirrors.declared_services()
+    shared = [o.name for o in mirrors.mirror_owners(report) if mirrors.is_shared(o.name)]
+    if shared and len(listed) != 1:
+        consequence = (
+            f"The part is done only when each of {', '.join(listed)} has answered."
+            if listed else
+            'STAPEL_GDPR["IDENTITY_MIRRORS"] does not list those services, so no '
+            "receipt can close the part and no account erasure completes."
+        )
+        problems.append(
+            CheckWarning(
+                'STAPEL_GDPR["DATA_OWNERS"] lists identity mirrors under a name '
+                f"that several services can share: {', '.join(shared)}. {consequence}",
+                hint=(
+                    "Declare one owner per service that keeps a copy of the user "
+                    'row, "identity_mirror:<service>", where <service> is its '
+                    "STAPEL_SERVICE_NAME, else its SERVICE_NAME; set one in every "
+                    "such service (stapel-core 0.81.0 or newer). Until then list "
+                    'the services in STAPEL_GDPR["IDENTITY_MIRRORS"].'
+                ),
+                id="gdpr.W024",
+            )
+        )
+    covered = mirrors.covered_services(report)
+    missing = [mirrors.owner_label(s) for s in listed if s not in covered]
+    if missing:
+        problems.append(
+            Error(
+                'Services in STAPEL_GDPR["IDENTITY_MIRRORS"] have no data owner '
+                f"claiming \"account\": {', '.join(missing)}.",
+                hint=(
+                    "They keep a copy of the user row and no erasure waits for "
+                    'them, so none is reported complete. Add the names to '
+                    'STAPEL_GDPR["DATA_OWNERS"] and bump DATA_OWNERS_VERSION.'
+                ),
+                id="gdpr.E025",
+            )
+        )
+    return problems
+
+
+def check_undeclared_mirror_answers(app_configs=None, databases=None, **kwargs):
+    """``gdpr.W026`` — identity mirrors known only because they answered."""
+    from . import mirrors
+    from .models import DataOwnerHealth, MirrorReceipt
+
+    report = data_owner_report()
+    if report.unconfigured:
+        return []
+
+    def answered(alias):
+        alive = DataOwnerHealth.objects.using(alias).filter(
+            owner__startswith=mirrors.OWNER_PREFIX, last_alive_at__gte=mirrors.alive_since(),
+        ).values_list("owner", flat=True)
+        receipts = MirrorReceipt.objects.using(alias).filter(undeclared=True).exclude(
+            # Nobody can say which service it was once the erasure is over.
+            service="", request__state="deleted",
+        ).values_list("service", flat=True)
+        return {mirrors.service_in(o) for o in alive if mirrors.is_mirror(o)} | set(receipts)
+
+    found = _db_query(databases, MirrorReceipt, answered) or set()
+    missing = sorted(mirrors.owner_label(s) for s in found - mirrors.covered_services(report))
+    if not missing:
+        return []
+    return [
+        CheckWarning(
+            "Services that are not declared data owners answer as identity "
+            f"mirrors: {', '.join(missing)}.",
+            hint=(
+                "They keep a copy of the user row. No account erasure completes "
+                "while they answer the probe undeclared. Add the names to "
+                'STAPEL_GDPR["DATA_OWNERS"]; for a service that is not named, set '
+                "its STAPEL_SERVICE_NAME first. Then review earlier erasures with "
+                "`manage.py gdpr_audit_mirror_receipts`."
+            ),
+            id="gdpr.W026",
+        )
+    ]
+
+
 def register_checks() -> None:
     """Called from ``AppConfig.ready``; idempotent."""
     register(check_data_owner_registry, "gdpr")
@@ -970,6 +1073,8 @@ def register_checks() -> None:
     register(check_requested_notification_types, "gdpr")
     register(check_closure_processing_enabled, "gdpr")
     register(check_issuer_location, "gdpr")
+    register(check_identity_mirrors, "gdpr")
+    register(check_undeclared_mirror_answers, "gdpr", "database")
     register(check_reregistration_hashes, "gdpr", "database")
     register(check_erased_without_local_owner, "gdpr", "database")
     register(check_data_owner_liveness, "gdpr", "database")

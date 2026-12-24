@@ -27,7 +27,7 @@ from stapel_core.gdpr import (
     gdpr_registry,
 )
 
-from . import export_store, lifecycle, metrics
+from . import export_store, lifecycle, metrics, mirrors
 from .conf import gdpr_settings, parse_switch
 from .models import (
     AccountClosureRequest,
@@ -36,6 +36,7 @@ from .models import (
     ErasurePart,
     ErasureRequest,
     LegalHold,
+    MirrorReceipt,
 )
 from .owners import SUBJECT_ACCOUNT, data_owner_report, subject_types
 
@@ -1100,9 +1101,11 @@ class GDPROrchestrator:
         silent = erasure.unanswered_owners
         if not silent:
             # Every owner answered and the erasure still cannot be certified.
-            self._record_attempt_failure(closure, claim, {
-                'registry' if registry.problems else 'receipts': 'NotCertifiable',
-            })
+            undeclared = mirrors.undeclared_for(erasure, registry)
+            self._record_attempt_failure(closure, claim, (
+                {'registry': 'NotCertifiable'} if registry.problems
+                else dict.fromkeys(undeclared, 'NotDeclared') or {'receipts': 'NotCertifiable'}
+            ))
             return
 
         attempts, error = prior_attempts, ''
@@ -1392,6 +1395,7 @@ class GDPROrchestrator:
         counts: dict | None = None,
         *,
         over_comm: bool = False,
+        sender: str = '',
     ) -> None:
         """Record an owner's erasure receipt; finalize when it was the last.
 
@@ -1403,6 +1407,9 @@ class GDPROrchestrator:
         ran its provider, which could no longer find the user's rows. One that
         already has its receipt only repeats it. An operator who erased that
         owner's data by hand calls this directly.
+
+        An ``identity_mirror`` receipt counts for the service that sent it: the
+        one in the owner name, else *sender*. See :mod:`stapel_gdpr.mirrors`.
         """
         # The request row is locked before the part is written: two last
         # receipts landing together would otherwise each see the other's part
@@ -1423,6 +1430,13 @@ class GDPROrchestrator:
                 )
                 return
 
+            if request.subject_type == SUBJECT_ACCOUNT and mirrors.is_mirror(service):
+                self._record_mirror_receipt(request, service, sender, receipt_id, counts)
+                self._maybe_finalize(request)
+                if not closure_processing_enabled():
+                    self._finish_when_enabled(request)
+                return
+
             updated = ErasurePart.objects.filter(
                 request=request, owner=service,
             ).exclude(state=ErasurePart.STATE_DONE).update(
@@ -1439,6 +1453,100 @@ class GDPROrchestrator:
             self._maybe_finalize(request)
             if not closure_processing_enabled():
                 self._finish_when_enabled(request)
+
+    def _record_mirror_receipt(self, request: ErasureRequest, owner: str, sender: str,
+                               receipt_id: str, counts: dict | None) -> None:
+        """Store one service's receipt and close the parts it completes.
+
+        The caller holds the request's row lock. The first receipt of a service
+        is the record; a repeated one changes nothing.
+        """
+        registry = data_owner_report()
+        service = mirrors.sender_of(owner, sender)
+        undeclared = service not in mirrors.covered_services(registry)
+        receipt, created = MirrorReceipt.objects.get_or_create(
+            request=request, owner=owner[:128], service=service[:128],
+            defaults={
+                'receipt_id': (receipt_id or f'{owner}:{request.correlation_id}')[:128],
+                'counts': counts or {},
+                'undeclared': undeclared,
+            },
+        )
+        if undeclared and not receipt.undeclared:
+            MirrorReceipt.objects.filter(pk=receipt.pk).update(undeclared=True)
+        if created and (undeclared or not service):
+            logger.error(
+                'gdpr.section.erased from %s [correlation=%s owner=%s]: %s',
+                service or 'an unnamed service', request.correlation_id, owner,
+                'no declared data owner stands for it, the erasure is not complete'
+                if undeclared else 'the receipt closes nothing',
+            )
+        self._sync_mirror_parts(request, registry)
+
+    @staticmethod
+    def _sync_mirror_parts(request: ErasureRequest, registry) -> None:
+        """Make the mirror parts say what the stored receipts prove.
+
+        The caller holds the request's row lock. A mirror declared after the
+        request was opened gets its part here. A shared part is done once every
+        service behind it has answered; one that an earlier release closed on
+        the first receipt is opened again. A part under a service's own name is
+        never reopened.
+        """
+        if (request.subject_type != SUBJECT_ACCOUNT
+                or request.state == ErasureRequest.STATE_DELETED):
+            return
+        now = timezone.now()
+        parts = {p.owner: p for p in request.parts.all() if mirrors.is_mirror(p.owner)}
+        for owner in mirrors.mirror_owners(registry):
+            if owner.name not in parts:
+                parts[owner.name] = ErasurePart.objects.create(
+                    request=request, owner=owner.name, deadline=now + owner.timeout,
+                    kind=ErasurePart.KIND_LOCAL if owner.is_local else ErasurePart.KIND_REMOTE,
+                )
+
+        confirmed = mirrors.confirmed_services(request)
+        for part in parts.values():
+            awaited = mirrors.awaited_services(part.owner, registry)
+            proven = bool(awaited) and confirmed.issuperset(awaited)
+            if part.state == ErasurePart.STATE_DONE:
+                if proven or not mirrors.is_shared(part.owner):
+                    continue
+                owner = registry.owner(part.owner)
+                timeout = owner.timeout if owner else timedelta(
+                    hours=float(gdpr_settings.OWNER_TIMEOUT_HOURS or 24),
+                )
+                MirrorReceipt.objects.get_or_create(
+                    request=request, owner=part.owner, service='',
+                    defaults={
+                        'receipt_id': part.receipt_id, 'counts': part.counts,
+                        'received_at': part.receipt_at or now,
+                    },
+                )
+                part.state, part.receipt_id, part.receipt_at = ErasurePart.STATE_PENDING, '', None
+                part.counts, part.deadline = {}, now + timeout
+                part.note = 'reopened: closed without a receipt from every service behind this name'
+                part.save(update_fields=[
+                    'state', 'receipt_id', 'receipt_at', 'counts', 'deadline', 'note',
+                ])
+            elif proven:
+                receipts = {
+                    r.service: r for r in request.mirror_receipts.filter(service__in=awaited)
+                }
+                single = receipts.get(awaited[0]) if len(awaited) == 1 else None
+                part.state = ErasurePart.STATE_DONE
+                part.receipt_id = (
+                    single.receipt_id if single else f'{part.owner}:{request.correlation_id}'
+                )[:128]
+                part.receipt_at = now
+                part.counts = (
+                    single.counts if single else {s: r.counts for s, r in receipts.items()}
+                )
+                part.save(update_fields=['state', 'receipt_id', 'receipt_at', 'counts'])
+
+        request.mirror_receipts.filter(
+            undeclared=True, service__in=mirrors.covered_services(registry),
+        ).update(undeclared=False)
 
     @staticmethod
     def _is_late_local_receipt(request: ErasureRequest, name: str) -> bool:
@@ -1464,8 +1572,7 @@ class GDPROrchestrator:
             erasure_next_attempt_at=timezone.now(), erasure_attempts=0, erasure_stuck_at=None,
         )
 
-    @staticmethod
-    def _record_local_receipt(request: ErasureRequest, registry, section: str) -> None:
+    def _record_local_receipt(self, request: ErasureRequest, registry, section: str) -> None:
         """Write the receipt of a local owner whose provider just ran.
 
         An owner declared local but never registered has no provider to run,
@@ -1473,6 +1580,16 @@ class GDPROrchestrator:
         """
         owner = registry.owner(section)
         if owner is None or not owner.is_local or not owner.claims(request.subject_type):
+            return
+        if request.subject_type == SUBJECT_ACCOUNT and mirrors.is_shared(section):
+            from stapel_core.comm.config import service_name
+
+            with transaction.atomic():
+                self._lock_erasure(request.pk)
+                self._record_mirror_receipt(
+                    request, section, service_name(),
+                    f'{LOCAL_RECEIPT_PREFIX}{timezone.now().isoformat()}', None,
+                )
             return
         part = request.parts.filter(owner=section).first()
         if part and part.state != ErasurePart.STATE_DONE:
@@ -1591,7 +1708,8 @@ class GDPROrchestrator:
         registry = data_owner_report()
         if closure is not None:
             self._open_local_parts(request, registry)
-        blockers = list(registry.problems)
+        self._sync_mirror_parts(request, registry)
+        blockers = [*registry.problems, *mirrors.blockers(request, registry)]
         if not registry.owners_for(request.subject_type):
             # An erasure nobody was asked to perform must not report itself
             # complete; the inventory is what is wrong, and it says so here.
@@ -1765,6 +1883,7 @@ class GDPROrchestrator:
         """
         from stapel_core.comm import mutate_and_emit
 
+        self._retry_answered_account_erasures()
         overdue = ErasurePart.objects.filter(
             state=ErasurePart.STATE_PENDING,
             deadline__lte=timezone.now(),
@@ -1802,6 +1921,19 @@ class GDPROrchestrator:
                     key=request.correlation_id,
                 )
         return count
+
+    def _retry_answered_account_erasures(self) -> None:
+        """Try again to certify account erasures that have no closure and no
+        open part: the worker retries closures only, and the inventory that
+        held these back may have been corrected since."""
+        open_parts = ErasurePart.objects.filter(request=OuterRef('pk')).exclude(
+            state=ErasurePart.STATE_DONE,
+        )
+        for request in ErasureRequest.objects.filter(
+            ~Exists(open_parts), state=ErasureRequest.STATE_ERASING,
+            subject_type=SUBJECT_ACCOUNT, closure__isnull=True,
+        ):
+            self._maybe_finalize(request)
 
     def plan_redrive(self, request: ErasureRequest) -> 'RedrivePlan':
         """What re-driving one TIMEOUT request would do. Dry-run and apply
@@ -1928,6 +2060,10 @@ class GDPROrchestrator:
                     part.save(update_fields=['state', 'deadline', 'note'])
                 request.state = ErasureRequest.STATE_ERASING
                 request.save(update_fields=['state'])
+                # Asked again: whoever answered without a name answers again.
+                request.mirror_receipts.filter(service='', undeclared=True).update(
+                    undeclared=False,
+                )
                 if plan.unanswered:
                     emit(
                         'gdpr.erasure.requested',
@@ -2000,11 +2136,28 @@ class GDPROrchestrator:
                     correlation_id, list(registry.names))
         return correlation_id
 
-    def record_owner_alive(self, owner: str, subject_types_answered: list[str]) -> None:
-        """Store an owner's ``gdpr.owner.alive`` answer."""
+    def record_owner_alive(self, owner: str, subject_types_answered: list[str],
+                           *, sender: str = '') -> None:
+        """Store an owner's ``gdpr.owner.alive`` answer.
+
+        A mirror that answers under a shared name is stored under its own,
+        when *sender* tells which service it is.
+        """
+        registry = data_owner_report()
+        if mirrors.is_mirror(owner) and mirrors.is_shared(owner):
+            service = mirrors.sender_of(owner, sender)
+            own_name = mirrors.owner_label(service)
+            if service and own_name != owner:
+                self._stamp_alive(own_name, subject_types_answered, registry)
+                if registry.owner(owner) is None:
+                    return
+        self._stamp_alive(owner, subject_types_answered, registry)
+
+    @staticmethod
+    def _stamp_alive(owner: str, subject_types_answered: list[str], registry) -> None:
         from .models import DataOwnerHealth
 
-        declared = data_owner_report().owner(owner)
+        declared = registry.owner(owner)
         DataOwnerHealth.objects.update_or_create(
             owner=owner,
             defaults={

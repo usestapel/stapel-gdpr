@@ -24,7 +24,7 @@ Stapel ground rules apply: modules never import each other; all cross-module com
 | Legal hold (Art. 17(3)) | `LegalHold` model, `LegalHold.is_held(user_id)`; Django admin | Blocks `initiate_closure` and `execute_deletion`; held users skipped by grace-period worker and retention cleanup |
 | Re-registration detection | `is_reregistration`, `store_hashes`, `compute_hash` (`reregistration.py`), `ReRegistrationHash` model | One purpose-bound keyed HMAC-SHA256 of normalized email/phone, 24-month retention (`RETENTION = 730 days`); hashes captured automatically before erasure. Rows written around `store_hashes` are `scheme='unverified'`, never match, and are reported by `gdpr.E004` |
 | Background workers | `tasks.py`: `run_data_export`, `sweep_pending_exports`, `process_expired_grace_periods`, `check_inactive_accounts`, `run_retention_cleanup`, `purge_expired_exports`, `reconcile_export_store`, `sweep_deletion_deadlines`, `probe_data_owners`, `sweep_dsar_deadlines`; `get_gdpr_beat_schedule()` | Celery tasks when celery is installed (`stapel-gdpr[celery]`), inline `InlineTask`s otherwise; host composes the beat schedule (or cron) explicitly |
-| Boot-time configuration checks | `checks.py` (`gdpr.E001/E002/W003/E004/W005/E006/W006/W007/W008/E009/E010/W011/W012/E013/W013/W014/W015/W016/W017/W018/E019/W020/E021/W022/I023`), registered from `apps.ready()` | `manage.py check` fails on a missing/stale data-owner inventory, an owner name no installed library declares (`E009`), an installed owner the inventory omits (`E010`), unverified hash rows, or an export root inside a served root (`E013` — a personal-data archive at an unauthenticated, cacheable URL), and warns on every open escape hatch, every deliberate owner opt-out (`W011`), every subject an owner erases and the host never asks about (`W012`), every owner that stopped answering probes (`W006`), every unacknowledged data-subject request (`W008`), an unnamed export root (`W013` — archives local to whichever process wrote them) peer export slices landing in a served `default_storage` (`W014`), an unwired `AccountClosureGuardMiddleware` (`W015`), and a requested notification type the in-process stapel-notifications does not register (`W016`) |
+| Boot-time configuration checks | `checks.py` (`gdpr.E001/E002/W003/E004/W005/E006/W006/W007/W008/E009/E010/W011/W012/E013/W013/W014/W015/W016/W017/W018/E019/W020/E021/W022/I023/W024/E025/W026`), registered from `apps.ready()` | `manage.py check` fails on a missing/stale data-owner inventory, an owner name no installed library declares (`E009`), an installed owner the inventory omits (`E010`), unverified hash rows, or an export root inside a served root (`E013` — a personal-data archive at an unauthenticated, cacheable URL), and warns on every open escape hatch, every deliberate owner opt-out (`W011`), every subject an owner erases and the host never asks about (`W012`), every owner that stopped answering probes (`W006`), every unacknowledged data-subject request (`W008`), an unnamed export root (`W013` — archives local to whichever process wrote them) peer export slices landing in a served `default_storage` (`W014`), an unwired `AccountClosureGuardMiddleware` (`W015`), and a requested notification type the in-process stapel-notifications does not register (`W016`) |
 | Inactivity closure | `check_inactive_accounts` | 12-month inactivity → closure (`trigger='inactivity'`); warning notifications at 60 and 14 days before |
 | Microservices completion consumer | `manage.py consume_gdpr_completions` | Consumes `gdpr.export.completed` / `gdpr.delete.completed` bus events |
 
@@ -46,6 +46,7 @@ Public API (`stapel_gdpr.__all__`, lazily imported): `LegalHold`, `gdpr_orchestr
 | `ERASURE_AUTHORIZER` | `""` (staff only) | Dotted path to `authorize(request, subject_type, subject_key) -> bool` for `POST /erasures`. Only the host knows whether this user owns that recording; an authorizer that cannot be imported, or that raises, refuses |
 | `SUBPROCESSORS` | `[]` | Processors and their contractual deletion windows: `[{"name": "openai", "window_days": 30}]`. One `SubprocessorObligation` per entry when an erasure completes; `fully_erased_by` is the max of our `due_at` and theirs |
 | `DSAR_STAFF_EMAILS` | `[]` | Where `gdpr.dsar.opened` goes. Empty means nobody is told a request arrived, which is how a 30-day statutory clock is missed |
+| `IDENTITY_MIRRORS` | `[]` | Services that keep a copy of the user row, by service name. Each must be a declared owner `identity_mirror:<service>` (`gdpr.E025`). Tells which services stand behind a shared `identity_mirror` owner (`gdpr.W024`). See [Identity mirrors](#identity-mirrors) |
 | `DATA_OWNERS_VERSION` | `""` | Stamped onto each closure (`registry_version`) so an audit can tell which inventory certified it. Bump whenever `DATA_OWNERS` changes |
 | `OWNER_TIMEOUT_HOURS` | `24` | Default per-owner receipt deadline; `sweep_deletion_deadlines` flips overdue parts to `timeout`, which keeps blocking `deleted` and emits `gdpr.erasure.timeout` |
 | `ERASURE_MAX_ATTEMPTS` | `10` | Failed attempts an account erasure gets before the worker marks it stuck, counted separately for the local work and for silent remote owners. Spaced 15 min doubling to 24 h: ten local failures take about 3.5 days |
@@ -100,6 +101,52 @@ An `ErasureRequest` creates one `ErasurePart` per owner that claims its
 `subject_type`, so a recording erasure waits for `recordings` and `media` and
 never blocks on `billing`. A plain list (`["auth", "profiles"]`) is still
 accepted and means `["account"]` for every entry — nothing breaks on the bump.
+
+#### Identity mirrors
+
+A service with `JWT_CREATE_USERS_FROM_TOKEN` on keeps a copy of each user row,
+and stapel-core registers the copy as a data owner. **Declare one owner per such
+service**, `identity_mirror:<service>`, where `<service>` is its
+`STAPEL_SERVICE_NAME`, else its `SERVICE_NAME`, lower case, with `-` for spaces
+and underscores:
+
+```python
+STAPEL_GDPR = {
+    "DATA_OWNERS": {
+        "auth": ["account"],
+        "identity_mirror:chat": ["account"],
+        "identity_mirror:profiles": ["account"],
+    },
+    "IDENTITY_MIRRORS": ["chat", "profiles"],  # optional cross-check, gdpr.E025
+}
+```
+
+Two names are shared by several services: the bare `identity_mirror` (what
+stapel-core 0.79 and 0.80 send) and `identity_mirror:users`, the app label of
+the user model, which every service without either name falls back to. A part
+under a shared name is done only when **each** service in `IDENTITY_MIRRORS` has
+answered, and never while that list is empty (`gdpr.W024`).
+
+A receipt counts for the service in the owner name, else for the `service` of
+the event envelope (`STAPEL_COMM["SERVICE"]`, else `SERVICE_NAME`). Without
+either the sender is unknown and the receipt closes nothing. Each receipt is a
+`MirrorReceipt` row.
+
+An account erasure is held open, and names the service in `mirror_problems`,
+while a service known to mirror is not declared. Known means: listed in
+`IDENTITY_MIRRORS`, registered in this process, answering `gdpr.owner.probe`
+within `OWNER_ALIVE_MAX_AGE_HOURS`, or having sent a receipt for this erasure
+(`gdpr.W026`). `DATA_OWNERS_OPT_OUT` does not exempt a mirror. A receipt that
+arrives after completion turns the `outcome` to `incomplete`. **A mirror that is
+in none of these is unknown here**: this service cannot read other services'
+settings or tables.
+
+Once the inventory is corrected, open erasures go on by themselves: the service
+gets a part, a receipt it already sent counts, and otherwise it is asked again
+after its deadline. A closure that is already stuck needs `--redrive`.
+
+`manage.py gdpr_audit_mirror_receipts` (read-only) lists completed account
+erasures without a receipt from every known mirror.
 
 Three ways to participate, all fork-free:
 
@@ -156,7 +203,7 @@ Comm **Actions consumed** (`actions.py`):
 
 | Action | Payload (schema-validated) | Handler |
 |---|---|---|
-| `gdpr.section.erased` | `correlation_id`, `owner` (or the older `service`), `subject_type`, `subject_key`, `receipt_id`, `counts` (all optional but `correlation_id`) | `handle_section_erased` → stores the receipt on the matching `ErasurePart`, finalizes the request when every claiming owner has one |
+| `gdpr.section.erased` | `correlation_id`, `owner` (or the older `service`), `subject_type`, `subject_key`, `receipt_id`, `counts` (all optional but `correlation_id`) | `handle_section_erased` → stores the receipt on the matching `ErasurePart`, finalizes the request when every claiming owner has one. A receipt from an `identity_mirror` owner counts for the service that sent it |
 | `gdpr.owner.alive` | `owner`, `subject_types`, `correlation_id` (optional) | `handle_owner_alive` → stamps `DataOwnerHealth`, which `gdpr.W006` and `GET owners/health` read |
 | `gdpr.erasure.open` | `subject_type`, `subject_key`, `workspace_id?`, `requested_by?`, `origin?`, `idempotency_key?` (schema in `schemas/consumes/`) | `handle_erasure_open` → `request_erasure`. Fire-and-forget intake for a service that cannot import the orchestrator. Idempotent on `idempotency_key`; a malformed or unknown-subject payload is logged and dropped, never retried forever |
 
@@ -330,6 +377,7 @@ whose `erasure_next_attempt_at` is null or past, oldest first, at most
 | Awaiting remote receipts inside their deadline | Nothing; looks again after the last deadline | no |
 | Remote owners timed out | Asks the silent ones again, same correlation id | yes, in a budget of its own |
 | Every owner answered, inventory unsound (`gdpr.E001/E002`) | Tries to certify again | yes |
+| Every owner answered, an identity mirror is not declared (`identity_mirror:<service>:NotDeclared`) | Tries to certify again | yes |
 | The identity is erased and a local owner has no receipt | Nothing: stuck, `<owner>:RegisteredAfterIdentityErased` | stuck at once |
 | The user is active again (`is_active`), also before the first attempt | Nothing: stuck, `UserActiveDuringErasure`; stays in `grace` if the erasure had not begun | stuck at once |
 | `cancelled_at` is set (a 0.9.6 worker overwrote a cancelled closure) | Nothing: stuck, `CancelledDuringErasure` | stuck at once |

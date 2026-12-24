@@ -785,6 +785,7 @@ def _erasure_dto(request_row: ErasureRequest) -> ErasureStatusDTO:
         ],
         unreceipted_owners=request_row.unreceipted_owners,
         unanswered_owners=request_row.unanswered_owners,
+        mirror_problems=request_row.mirror_problems,
     )
 
 

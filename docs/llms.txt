@@ -2,7 +2,7 @@
 
 GDPR compliance: staged async data export (Art. 15/20) with status polling and download; subject-scoped erasure (Art. 17) — account, workspace, meeting, recording, document, file — each proven by one receipt per data owner that claims the subject type, with a purge SLA, timeout sweep and a subprocessor ledger behind `fully_erased_by`; account closure keeps its cancellable 30-day grace and produces an ErasureRequest at grace end; DSAR intake (Art. 12) with automated acknowledgement and both statutory clocks; data-owner liveness probing; inactivity closure, retention cleanup, LegalHold and ReRegistrationHash; orchestrated through an in-process GDPRProvider registry (stapel_core.gdpr.gdpr_registry) plus comm confirmation (gdpr.section.erased) for remote owners.
 
-Contract: axes 3 · surface 19 · extension points 4 · operations 15 · error codes 62.
+Contract: axes 3 · surface 19 · extension points 4 · operations 15 · error codes 64.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Configuration axes — what a product switches on
@@ -48,7 +48,7 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
   The signup-time check: true if this email/phone belonged to a previously erased account within the 24-month retention window (part of stapel_gdpr.__all__). Call this from ANY registration/invite-acceptance flow instead of querying ReRegistrationHash directly — the salt and normalization here must match store_hashes' write side exactly, and a hand-rolled lookup silently never matches (wrong case-fold, wrong phone digit-stripping), making banned/deleted users re-registering invisible.
 ### factory
 - compute_hash — stapel_gdpr.reregistration.compute_hash
-  The low-level purpose-bound keyed HMAC underneath store_hashes/is_reregistration — normalizes then hashes one email-or-phone value. This is the ONE re-registration hash format in the fleet: the store lives in this library, so its format is defined here and every writer must go through store_hashes rather than hashing into the table itself (a plain SHA-256 of a normalized email is dictionary-recoverable). NOT exported in stapel_gdpr.__all__: call store_hashes or is_reregistration unless you are writing a one-off data migration that needs the exact same digest for an existing row.
+  The low-level purpose-bound keyed HMAC underneath store_hashes/is_reregistration — normalizes then hashes one email-or-phone value. This is the ONE re-registration hash format: every writer must go through store_hashes rather than hashing into the table itself (a plain SHA-256 of a normalized email is dictionary-recoverable). NOT exported in stapel_gdpr.__all__: call it only from a one-off data migration that needs the same digest for an existing row.
 - declared_subprocessors — stapel_gdpr.subprocessors.declared_subprocessors
   STAPEL_GDPR["SUBPROCESSORS"] resolved to (name, window_days) pairs, accepting both the bare-name and the {"name", "window_days"} forms. Read it instead of the raw setting when a host page or report needs to show which processors are declared and how long each one's window is.
 - get_gdpr_beat_schedule — stapel_gdpr.tasks.get_gdpr_beat_schedule
@@ -96,11 +96,12 @@ Paths are relative to `/gdpr/api/v1/`.
 - POST /user/data-export/request — gdpr_api_v1_user_data_export_request_create
 - GET /user/data-export/status — gdpr_api_v1_user_data_export_status_retrieve
 
-## Error codes (62) — the StapelError envelope
+## Error codes (64) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.bad_request [400] fix_input
 - error.400.captcha_invalid [400] retry
 - error.400.captcha_required [400] retry
+- error.400.expected_account_invalid [400] bug
 - error.400.expected_list [400] fix_input
 - error.400.field.blank [400] fix_input {field}
 - error.400.field.does_not_exist [400] fix_input {field}
@@ -142,6 +143,7 @@ Render `t(code, params)`; branch UX on the remediation. Localized text lives in 
 - error.405.method_not_allowed [405] retry
 - error.406.not_acceptable [406] retry
 - error.408.request_timeout [408] retry
+- error.409.account_mismatch [409] reauthenticate
 - error.409.conflict [409] fix_input
 - error.409.gdpr.closure_already_pending [409] fix_input
 - error.409.gdpr.export_cooldown [409] fix_input

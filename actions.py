@@ -117,6 +117,7 @@ def handle_section_erased(event):
         receipt_id=str(event.payload.get("receipt_id") or ""),
         counts=event.payload.get("counts") or {},
         over_comm=True,
+        sender=event.service or "",
     )
 
 
@@ -139,4 +140,5 @@ def handle_owner_alive(event):
 
     gdpr_orchestrator.record_owner_alive(
         owner, list(event.payload.get("subject_types") or []),
+        sender=event.service or "",
     )

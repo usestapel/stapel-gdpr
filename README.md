@@ -30,7 +30,7 @@ pip install stapel-gdpr
 | Config axes | 3 |
 | Usage surface | 19 |
 | Extension points | 4 |
-| Error codes | 62 |
+| Error codes | 64 |
 | Fleet dependencies | [`stapel-core`](https://github.com/usestapel/stapel-core) |
 
 ## Documentation

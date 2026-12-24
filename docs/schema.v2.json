@@ -506,6 +506,9 @@
                       ],
                       "unanswered_owners": [
                         "media"
+                      ],
+                      "mirror_problems": [
+                        "identity_mirror: no receipt from chat"
                       ]
                     }
                   }
@@ -671,6 +674,9 @@
                         ],
                         "unanswered_owners": [
                           "media"
+                        ],
+                        "mirror_problems": [
+                          "identity_mirror: no receipt from chat"
                         ]
                       }
                     ]
@@ -1503,7 +1509,7 @@
           },
           "outcome": {
             "type": "string",
-            "description": "What the report may say — pending, complete, or incomplete. Never complete while an owner is unanswered or completeness was waived; incomplete also when an account closure completed while the issuer was not confirmed",
+            "description": "What the report may say — pending, complete, or incomplete. Never complete while an owner is unanswered or completeness was waived; incomplete also when an account closure completed while the issuer was not confirmed, or when a service that is not a declared data owner answered it",
             "example": "incomplete"
           },
           "completed_at": {
@@ -1552,6 +1558,16 @@
             "description": "Owners that never answered — the subset that went silent rather than reporting a failure",
             "example": [
               "media"
+            ]
+          },
+          "mirror_problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why copies of the user row kept by other services are not all proven erased, naming the services",
+            "example": [
+              "identity_mirror: no receipt from chat"
             ]
           }
         },

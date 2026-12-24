@@ -50,6 +50,13 @@ Configure in Django settings::
         # accident would have been. The name has to be the one the library
         # declares; there is no wildcard.
         "DATA_OWNERS_OPT_OUT": [],
+        # Services that keep a copy of this deployment's user rows (every
+        # service with JWT_CREATE_USERS_FROM_TOKEN on), by the name they run
+        # under. Each needs the data owner "identity_mirror:<service>"
+        # (gdpr.E025). This service cannot read their settings: a service
+        # missing here is found only if it answers. Also says which services
+        # share a bare "identity_mirror" owner (gdpr.W024).
+        "IDENTITY_MIRRORS": ["profiles", "chat"],
         # Grace given to an owner before its erasure part is marked timed
         # out (a timed-out part blocks DELETED just like a failed one).
         "OWNER_TIMEOUT_HOURS": 24,
@@ -201,6 +208,7 @@ gdpr_settings = AppSettings(
         "DATA_OWNERS": [],
         "DATA_OWNERS_VERSION": "",
         "DATA_OWNERS_OPT_OUT": [],
+        "IDENTITY_MIRRORS": [],
         "SUBJECT_TYPES": [
             "account", "workspace", "meeting", "recording", "document", "file",
         ],
