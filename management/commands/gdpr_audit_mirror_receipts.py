@@ -10,7 +10,12 @@ service was not a declared data owner, and on the first receipt when several
 services shared one owner name. Each line names a completed request and the
 services that have not confirmed that account in any completed request:
 
-    request=17 closure=9 completed=2026-01-02T03:04:05+00:00 missing=chat,profiles
+    request=17 closure=9 completed=2026-01-02T03:04:05+00:00 active=no last_login=- missing=chat,profiles
+
+``active`` and ``last_login`` are those of the user row now (absent without one).
+A re-drive refuses an active account that still names a person; look at it
+first. An old or empty ``last_login`` does not prove that nobody uses it: it is
+stamped on sign-in, not when a token is refreshed.
 
 ``missing=unknown`` means that the part was closed under a shared name and
 nothing says which services stand behind it: declare them first.
@@ -44,7 +49,7 @@ from collections import defaultdict
 from django.core.management.base import BaseCommand
 from django.db.models import F, Min, Q
 
-from stapel_gdpr import mirrors
+from stapel_gdpr import lifecycle, mirrors
 from stapel_gdpr.models import DataOwnerHealth, ErasurePart, ErasureRequest, MirrorReceipt
 from stapel_gdpr.owners import SUBJECT_ACCOUNT, data_owner_report
 
@@ -99,6 +104,7 @@ class Command(BaseCommand):
             last = chunk[-1].pk
             evidence = self._evidence(completed, chunk, registry)
             confirmed, shared, unproven, latest = evidence
+            self.users = lifecycle.users_by_key({r.subject_key for r in chunk})
             for request in chunk:
                 if latest[request.subject_key] != request.pk:
                     continue  # the newest erasure of an account speaks for it
@@ -148,9 +154,11 @@ class Command(BaseCommand):
         if self.ids_only:
             return str(request.pk)
         at = request.completed_at
+        user = self.users.get(request.subject_key)
         return (
             f'request={request.pk} closure={request.closure_id or "-"} '
             f'completed={at.isoformat() if at else "-"} '
+            f'{lifecycle.activity(user) + " " if user else ""}'
             f'missing={",".join(sorted(missing)) or "unknown"}'
         )
 

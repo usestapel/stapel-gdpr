@@ -202,6 +202,11 @@ class AccountClosureRequest(models.Model):
     # deleted). Unset means the person is still on file whatever the
     # providers reported, so DELETED is refused.
     identity_erased_at = models.DateTimeField(null=True, blank=True)
+    # What the erasure left in the identifying fields of the user row: field
+    # name -> keyed hash, without fields that are empty or hold stapel-core's
+    # tombstone. Any other value found later names a person again. Null: not
+    # erased, or erased by a release that did not record it.
+    identity_placeholder = models.JSONField(null=True, blank=True)
     # Retry state of the erasure itself (status DELETING). Failures counted
     # in the current phase: local work first, then the remote receipts.
     erasure_attempts = models.PositiveIntegerField(default=0, db_default=0)
@@ -446,13 +451,14 @@ class ErasureRequest(models.Model):
         no owner is unanswered, and completeness was not waived through
         ``ALLOW_ERASURE_WITHOUT_RECEIPTS``; TIMEOUT — and a waived DELETED —
         are INCOMPLETE, in that word, wherever the state is published. So is an
-        account whose issuer is not known to be in this project, and one
-        answered by a service that no declared owner stands for.
+        account whose issuer is not known to be in this project, one answered
+        by a service that no declared owner stands for, and one held open by
+        the user row (:attr:`identity_problem`).
         """
         if self.state == self.STATE_TIMEOUT:
             return self.OUTCOME_INCOMPLETE
         if self.state != self.STATE_DELETED:
-            return self.OUTCOME_PENDING
+            return self.OUTCOME_INCOMPLETE if self.identity_problem else self.OUTCOME_PENDING
         if self.completeness_waived or self.unreceipted_owners:
             return self.OUTCOME_INCOMPLETE
         if self.mirror_holds.exists():
@@ -460,6 +466,28 @@ class ErasureRequest(models.Model):
         if self.closure_id is not None and self.closure.issuer_unconfirmed:
             return self.OUTCOME_INCOMPLETE
         return self.OUTCOME_COMPLETE
+
+    @property
+    def identity_problem(self) -> str:
+        """Why the user row itself keeps this account erasure from completing.
+
+        Names fields, never values. Empty while the row is not due yet, and for
+        a completed report: it is not judged again.
+        """
+        from . import lifecycle
+        from .owners import SUBJECT_ACCOUNT
+
+        if self.subject_type != SUBJECT_ACCOUNT or self.state == self.STATE_DELETED:
+            return ''
+        if self.closure_id is None:
+            due = not self.unreceipted_owners
+        else:
+            due = self.closure.status == AccountClosureRequest.STATUS_DELETING and (
+                self.closure.identity_erased_at is not None
+                or 'primary_identity:' in self.closure.erasure_last_error
+            )
+        fields = lifecycle.unerased_fields(self.subject_key) if due else []
+        return f'user row: {", ".join(fields)} not erased' if fields else ''
 
     @property
     def mirror_problems(self) -> list[str]:

@@ -59,7 +59,8 @@ def open_from_payload(payload: dict):
     The one place the wire payload becomes a call, shared by the Action and
     the Function. Raises ``ValueError`` for a missing subject, a
     ``subject_type`` outside ``STAPEL_GDPR["SUBJECT_TYPES"]``, and an account
-    under a legal hold or with an open closure; the Action
+    that is active (without ``close_active_account``), under a legal hold or
+    with an open closure; the Action
     handler logs that and drops the message (a redelivery cannot fix a typo),
     while the Function lets it reach the caller, which can.
     """
@@ -77,6 +78,7 @@ def open_from_payload(payload: dict):
         requested_by=(str(payload.get("requested_by") or "").strip() or None),
         origin=(str(payload.get("origin") or "").strip() or "user"),
         idempotency_key=str(payload.get("idempotency_key") or "").strip(),
+        close_active_account=payload.get("close_active_account") is True,
     )
 
 
@@ -85,7 +87,7 @@ def erasure_request(payload: dict) -> dict:
     """Open an erasure and answer with its identity.
 
     Input: ``{"subject_type", "subject_key", "workspace_id"?,
-    "requested_by"?, "origin"?, "idempotency_key"?}``.
+    "requested_by"?, "origin"?, "idempotency_key"?, "close_active_account"?}``.
     Output: ``{"request_id", "due_at", "state"}``.
 
     ``due_at`` is when OUR systems must be clean (``ERASURE_SLA_DAYS``), not

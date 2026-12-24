@@ -115,6 +115,7 @@ jobs:
         run: |
           python -m pytest -v \
             tests/test_account_identity_erasure.py \
+            tests/test_account_erasure_rules.py \
             tests/test_erasure_retry.py \
             tests/test_erasure_retry_postgres.py \
             tests/test_erasure_outbox.py \

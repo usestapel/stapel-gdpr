@@ -163,6 +163,7 @@ class TestErasureRequestFunction:
             "subject_key": str(user.pk),
             "requested_by": str(user.pk),
             "origin": "dsar",
+            "close_active_account": True,
         })
         erasure = ErasureRequest.objects.get(pk=result["request_id"])
         assert erasure.origin == ErasureRequest.ORIGIN_DSAR

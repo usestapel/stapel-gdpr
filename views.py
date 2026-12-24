@@ -787,6 +787,7 @@ def _erasure_dto(request_row: ErasureRequest) -> ErasureStatusDTO:
         unreceipted_owners=request_row.unreceipted_owners,
         unanswered_owners=request_row.unanswered_owners,
         mirror_problems=request_row.mirror_problems,
+        identity_problem=request_row.identity_problem,
     )
 
 
@@ -817,8 +818,9 @@ class ErasureRequestView(GDPRAPIView):
             "callable; the default is staff only. An `account` whose user row "
             "still identifies a person is refused with "
             "`error.400.gdpr.unknown_subject_type`: it is erased by closing it "
-            "(`POST /user/account/close`). One that is already erased is "
-            "accepted, and its data owners are asked again."
+            "(`POST /user/account/close`). One that is already erased, and a "
+            "guest without e-mail and phone, is accepted, and the data owners "
+            "are asked."
         ),
         request=inline_serializer(
             name="GDPRErasureRequest",
@@ -865,10 +867,13 @@ class ErasureRequestView(GDPRAPIView):
                 requested_by=request.user.pk,
             )
         except ValueError as e:
-            if str(e) == "unknown_subject_type":
+            # `account_active`: the row came back after the look above.
+            if str(e) in ("unknown_subject_type", "account_active"):
                 return StapelErrorResponse(400, ERR_400_UNKNOWN_SUBJECT)
             if str(e) == "legal_hold":
                 return StapelErrorResponse(409, ERR_409_LEGAL_HOLD)
+            if str(e) == "closure_already_pending":
+                return StapelErrorResponse(409, ERR_409_CLOSURE_PENDING)
             return error_500_internal()
 
         return StapelResponse(

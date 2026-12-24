@@ -20,9 +20,23 @@ erases nothing twice.
 
 **Accounts.** A restored user row names the person again and can log in. It is
 closed anew without a grace period: deactivated, sessions revoked, every owner
-asked, identity erased. The command ends with exit code 1 when an account it
-looked at is still on file, and names the request. Run it BEFORE the restored
-system serves traffic.
+asked, identity erased. A restore brings rows back active, so the command first
+prints which of the accounts are active, with their ``last_login``, and goes on
+only with ``--yes``. An old or empty ``last_login`` does not prove that nobody
+uses the account: it is stamped on sign-in, not when a token is refreshed.
+
+Run it BEFORE the restored system serves traffic, and again until it exits 0.
+Every run reads the user rows of all accounts erased since the backup, whether
+or not it re-queued anything for them.
+
+**The records themselves.** The command knows only the erasures on record here.
+When this service's own tables came from the same backup, the later ones are
+gone. It cannot tell that from "there were none", so it refuses when none is on
+record after ``--restored-from``; ``--confirm-no-later-erasures`` says that there
+were none. An erasure that completed after the restore hides the loss.
+
+Exit codes: 0 — no account erased since the backup is on file; 1 — at least one
+is, also in a ``--dry-run``; 2 — refused, nothing was written.
 """
 from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError
@@ -33,7 +47,7 @@ from datetime import timedelta
 
 from stapel_gdpr import lifecycle
 from stapel_gdpr.errors import SessionRevocationUnavailable
-from stapel_gdpr.models import ErasureRequest
+from stapel_gdpr.models import AccountClosureRequest, ErasureRequest
 from stapel_gdpr.orchestrator import gdpr_orchestrator
 from stapel_gdpr.owners import SUBJECT_ACCOUNT
 
@@ -43,11 +57,16 @@ from stapel_gdpr.owners import SUBJECT_ACCOUNT
 #: the restored data.
 SLACK = timedelta(days=1)
 
+EXIT_REFUSED = 2
+CHUNK = 500
+
 
 class Command(BaseCommand):
     help = (
         "Re-queue erasures whose data a backup restore may have brought back. "
-        "Idempotent: safe to re-run for the same or an overlapping window."
+        "Idempotent: safe to re-run for the same or an overlapping window. Exit "
+        "codes: 0 no account erased since the backup is on file; 1 at least one "
+        "is; 2 refused, nothing was written."
     )
 
     def add_arguments(self, parser):
@@ -61,6 +80,17 @@ class Command(BaseCommand):
             action="store_true",
             help="Report what would be re-queued and write nothing.",
         )
+        parser.add_argument(
+            "--yes",
+            action="store_true",
+            help="Close the listed accounts although they are active.",
+        )
+        parser.add_argument(
+            "--confirm-no-later-erasures",
+            action="store_true",
+            help="State that no erasure completed after the backup. Needed when "
+                 "none is on record: they may have been lost in the same restore.",
+        )
 
     def handle(self, *args, **options):
         raw = options["restored_from"]
@@ -68,7 +98,8 @@ class Command(BaseCommand):
         if restored_from is None:
             raise CommandError(
                 f"--restored-from {raw!r} is not an ISO datetime "
-                "(e.g. 2026-08-01T03:00:00Z)"
+                "(e.g. 2026-08-01T03:00:00Z)",
+                returncode=EXIT_REFUSED,
             )
         if timezone.is_naive(restored_from):
             restored_from = timezone.make_aware(restored_from)
@@ -76,16 +107,25 @@ class Command(BaseCommand):
         cutoff = restored_from - SLACK
         # Only completed erasures can have been undone: an open one is still
         # being worked and its owners will erase the restored rows anyway.
-        candidates = ErasureRequest.objects.filter(
-            state=ErasureRequest.STATE_DELETED,
-            completed_at__gte=cutoff,
-        ).exclude(
-            # Already re-queued for an earlier (or the same) restore.
-            requeues__origin=ErasureRequest.ORIGIN_RESTORE_REQUEUE,
-        ).order_by("pk")
+        completed = ErasureRequest.objects.filter(
+            state=ErasureRequest.STATE_DELETED, completed_at__gte=cutoff,
+        )
+        if not options["confirm_no_later_erasures"] and not completed.filter(
+            completed_at__gte=restored_from,
+        ).exclude(origin=ErasureRequest.ORIGIN_RESTORE_REQUEUE).exists():
+            raise CommandError(
+                f"no erasure is on record as completed after {restored_from.isoformat()}. "
+                "Either there was none, or this service's own tables were restored from "
+                "the same backup and the records are lost: then only a list of erased ids "
+                "kept outside this database can tell which accounts to erase again. If "
+                "there was none, pass --confirm-no-later-erasures. Nothing was written.",
+                returncode=EXIT_REFUSED,
+            )
+
+        candidates = self._candidates(completed, cutoff)
+        self._announce_active(candidates, options)
 
         requeued = skipped = 0
-        on_file = []
         for source in candidates:
             if options["dry_run"]:
                 self.stdout.write(
@@ -104,6 +144,7 @@ class Command(BaseCommand):
                     source_request=source,
                     restored_from=restored_from,
                     note=f"re-queued after restore from {restored_from.isoformat()}",
+                    close_active_account=options["yes"],
                 )
             except IntegrityError:
                 # The unique (origin, source_request) pair lost a race with a
@@ -119,10 +160,8 @@ class Command(BaseCommand):
                     f"({source.subject_type}:{source.subject_key}): {e}"
                 )
                 skipped += 1
-                self._note_on_file(source, on_file)
                 continue
             requeued += 1
-            self._note_on_file(source, on_file)
             self.stdout.write(
                 f"re-queued {source.subject_type}:{source.subject_key} "
                 f"as request {clone.pk}"
@@ -135,15 +174,78 @@ class Command(BaseCommand):
                 f"{cutoff.isoformat()}; {skipped} skipped."
             )
         )
-        if on_file:
+        on_file, unproven = self._measure(completed)
+        if on_file or unproven:
             raise CommandError(
-                f"{len(on_file)} account(s) still identify a person, erased as request(s) "
-                f"{', '.join(map(str, on_file))}. See `gdpr_stuck_erasures --pending`; do not "
-                "serve traffic before they are erased, held or cleared by hand."
+                f"{len(on_file)} account(s) still identify a person"
+                + (f", erased as request(s) {', '.join(map(str, on_file))}" if on_file else "")
+                + (f"; {len(unproven)} cannot be judged, request(s) "
+                   f"{', '.join(map(str, unproven))}" if unproven else "")
+                + ". See `gdpr_stuck_erasures --pending`; do not serve traffic before they "
+                "are erased, held or cleared by hand."
             )
 
     @staticmethod
-    def _note_on_file(source, on_file) -> None:
-        if (source.subject_type == SUBJECT_ACCOUNT
-                and lifecycle.is_user_on_file(source.subject_key)):
-            on_file.append(source.pk)
+    def _candidates(completed, cutoff) -> list:
+        """What to ask for again: not re-queued yet for this or an earlier restore."""
+        again = {"requeues__origin": ErasureRequest.ORIGIN_RESTORE_REQUEUE}
+        # A re-queue made while the user row was still gone opened no closure.
+        # The row may have come back since, and that request will not erase it.
+        before_the_row = ErasureRequest.objects.filter(
+            subject_type=SUBJECT_ACCOUNT, origin=ErasureRequest.ORIGIN_RESTORE_REQUEUE,
+            closure__isnull=True, source_request__completed_at__gte=cutoff,
+        ).exclude(state=ErasureRequest.STATE_DELETED).exclude(**again)
+        return sorted(
+            [*completed.exclude(**again),
+             *(r for r in before_the_row if lifecycle.is_user_on_file(r.subject_key))],
+            key=lambda request: request.pk,
+        )
+
+    def _announce_active(self, candidates, options) -> None:
+        """Say which accounts are in use, as far as the rows can tell."""
+        keys = {r.subject_key: r for r in candidates if r.subject_type == SUBJECT_ACCOUNT}
+        closing = set(map(str, AccountClosureRequest.objects.filter(status__in=[
+            AccountClosureRequest.STATUS_GRACE, AccountClosureRequest.STATUS_DELETING,
+        ]).values_list("user_id", flat=True)))
+        accounts = active = 0
+        for key, user, fields in self._rows(sorted(keys)):
+            if not fields or str(user.pk) in closing:
+                continue
+            accounts += 1
+            if user.is_active:
+                active += 1
+                self.stdout.write(f"request={keys[key].pk} account={key} {lifecycle.activity(user)}")
+        if not accounts:
+            return
+        self.stdout.write(
+            f"accounts on file to close: {accounts}, active: {active}. An old or empty "
+            "last_login does not prove that an account is unused."
+        )
+        if active and not options["yes"] and not options["dry_run"]:
+            raise CommandError(
+                f"{active} account(s) are active and would be closed for good. Look at "
+                "them, then pass --yes. Nothing was written.",
+                returncode=EXIT_REFUSED,
+            )
+
+    def _measure(self, completed) -> tuple[list, list]:
+        """Newest request of every account erased since the cutoff whose row is
+        on file, and of those whose row cannot be judged."""
+        newest = dict(completed.filter(
+            subject_type=SUBJECT_ACCOUNT,
+        ).order_by("pk").values_list("subject_key", "pk"))
+        on_file, unproven = [], []
+        for key, user, fields in self._rows(sorted(newest)):
+            if fields:
+                judged = lifecycle.identity_left(user)
+                (on_file if judged else unproven).append(newest[key])
+        return sorted(on_file), sorted(unproven)
+
+    @staticmethod
+    def _rows(keys):
+        """``(subject key, user row, fields not erased)`` for those with a row."""
+        for start in range(0, len(keys), CHUNK):
+            users = lifecycle.users_by_key(keys[start:start + CHUNK])
+            recorded = lifecycle.recorded_placeholders(user.pk for user in users.values())
+            for key, user in users.items():
+                yield key, user, lifecycle.not_erased(user, recorded)

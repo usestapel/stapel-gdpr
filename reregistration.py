@@ -55,13 +55,15 @@ def _normalize(hash_type: str, value: str) -> str:
     value = (value or '').strip()
     if hash_type == 'email':
         return value.lower()
+    if hash_type != 'phone':
+        return value
     # phone: keep digits and a leading '+' (users.User already stores E.164)
     plus = '+' if value.startswith('+') else ''
     return plus + ''.join(c for c in value if c.isdigit())
 
 
 def compute_hash(hash_type: str, value: str) -> str:
-    """Purpose-bound keyed HMAC-SHA256 of a normalized email/phone."""
+    """Purpose-bound keyed HMAC-SHA256 of a normalized identifier."""
     normalized = _normalize(hash_type, value)
     message = f'{PURPOSE}:{hash_type}:{normalized}'.encode()
     return hmac.new(_key(), message, hashlib.sha256).hexdigest()

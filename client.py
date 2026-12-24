@@ -65,6 +65,7 @@ def request_erasure(
     requested_by: str | None = None,
     origin: str = "user",
     idempotency_key: str = "",
+    close_active_account: bool = False,
 ) -> dict:
     """Open an erasure for one subject, wherever this module happens to run.
 
@@ -77,11 +78,12 @@ def request_erasure(
 
     An ``account`` whose user row still identifies a person is CLOSED by this
     call, at once and without a grace period: deactivated, its sessions revoked,
-    its identity erased. Use the closure endpoints when the person may change
-    their mind.
+    its identity erased. While it is active that is refused (``account_active``)
+    unless ``close_active_account`` is True. Use the closure endpoints when the
+    person may change their mind.
 
     Raises ``ValueError`` for an unknown ``subject_type`` in-process, and for an
-    account under a legal hold or with an open closure; over a
+    account that is active, under a legal hold or has an open closure; over a
     transport the same refusal arrives wrapped as
     ``stapel_core.comm.FunctionCallError``, because that is what a Function
     failure is on the wire.
@@ -94,6 +96,9 @@ def request_erasure(
         "origin": str(origin or "user"),
         "idempotency_key": str(idempotency_key or ""),
     }
+    if close_active_account is True:
+        # Left out otherwise: a provider of an earlier release refuses the key.
+        payload["close_active_account"] = True
 
     if _remote():
         from stapel_core.comm import call

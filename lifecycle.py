@@ -37,11 +37,13 @@ import re
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.db import transaction
 
 from stapel_core.gdpr import identity as _core_identity
 
 from .conf import gdpr_settings
 from .errors import SessionRevocationUnavailable
+from .reregistration import compute_hash, is_reregistration
 
 logger = logging.getLogger(__name__)
 
@@ -78,14 +80,19 @@ __all__ = [
     "SESSIONS_REVOKED_ACTION",
     "access_state",
     "erase_identity",
+    "find_user",
     "identity_left",
+    "identity_unproven",
     "is_access_denied",
+    "is_erased",
     "issuer_confirmed",
     "issuer_location",
+    "not_erased",
     "is_user_active",
     "is_user_on_file",
     "revoke_sessions",
     "set_active",
+    "unerased_fields",
 ]
 
 
@@ -296,30 +303,168 @@ def _identity_snapshot(user) -> dict:
     }
 
 
-def _find_user(user_id):
+#: The whole user name ``create_anonymous_user`` generates. stapel-core has no
+#: predicate for the name, only the flag, and a guest can have chosen another.
+_GUEST_USERNAME = re.compile(r"anon_[0-9a-f]{8,32}")
+
+
+def _is_guest_name(user) -> bool:
+    return (
+        getattr(user, "is_anonymous", False) is True
+        and _GUEST_USERNAME.fullmatch(str(getattr(user, "username", ""))) is not None
+    )
+
+
+def find_user(user_id, *, lock: bool = False):
     """The user row, or None. A key that cannot be a user id has no row."""
+    users = get_user_model().objects.all()
     try:
-        return get_user_model().objects.filter(pk=user_id).first()
+        return (users.select_for_update() if lock else users).filter(pk=user_id).first()
     except (ValueError, ValidationError):
         return None
 
 
+def users_by_key(keys) -> dict:
+    """User rows by the subject key that names them, in one query."""
+    User = get_user_model()
+    ids = {}
+    for key in keys:
+        try:
+            ids[key] = User._meta.pk.to_python(key)
+        except (ValueError, ValidationError):
+            continue  # not a user id
+    rows = User.objects.in_bulk(set(ids.values()))
+    return {key: rows[pk] for key, pk in ids.items() if pk in rows}
+
+
+def activity(user) -> str:
+    """``active=... last_login=...`` for an operator who decides on an account.
+
+    An old or empty ``last_login`` does not prove that nobody uses it: it is
+    stamped on sign-in, not when a token is refreshed.
+    """
+    last_login = getattr(user, "last_login", None)
+    return (
+        f"active={'yes' if user.is_active else 'no'} "
+        f"last_login={last_login.isoformat() if last_login else '-'}"
+    )
+
+
+def recorded_placeholders(user_ids) -> dict:
+    """What the closures of these accounts left on their rows, by user id."""
+    from .models import AccountClosureRequest
+
+    recorded: dict = {}
+    for user_id, placeholder in AccountClosureRequest.objects.filter(
+        user_id__in=list(user_ids), identity_placeholder__isnull=False,
+    ).values_list("user_id", "identity_placeholder"):
+        recorded.setdefault(str(user_id), []).append(placeholder)
+    return recorded
+
+
+def _unerased(user, recorded=None) -> dict:
+    """Identifying fields of *user* that nothing shows to be erased.
+
+    Erased is: empty, the tombstone of stapel-core, or exactly what a closure
+    left there. The generated name of a guest without e-mail and phone names
+    nobody. *recorded* comes from :func:`recorded_placeholders`; without it this
+    account's are read.
+    """
+    held = _identity_snapshot(user)
+    if not held or (set(held) == {"username"} and _is_guest_name(user)):
+        return {}
+    if recorded is None:
+        recorded = recorded_placeholders([user.pk])
+    placeholders = recorded.get(str(user.pk), ())
+    return {
+        name: value for name, value in held.items()
+        if not any(p.get(name) == compute_hash(name, str(value)) for p in placeholders)
+    }
+
+
+def not_erased(user, recorded=None) -> list[str]:
+    """Names of the fields of *user* that nothing shows to be erased."""
+    return list(_unerased(user, recorded))
+
+
+def unerased_fields(user_id, *, lock: bool = False) -> list[str]:
+    """Names of the fields that keep an erasure of this account from completing."""
+    user = find_user(user_id, lock=lock)
+    return not_erased(user) if user is not None else []
+
+
+def identity_left(user, recorded=None) -> list[str]:
+    """Names of the fields of the *user* row that still identify a person.
+
+    Values that cannot be judged are not among them, see
+    :func:`identity_unproven`. Empty for both: the row was erased.
+    """
+    left = _unerased(user, recorded)
+    return [] if left and _is_unproven_placeholder(user, recorded) else list(left)
+
+
+def identity_unproven(user, recorded=None) -> list[str]:
+    """Names of the fields that a strategy of the host probably wrote, in a
+    closure by a release that did not record what it left."""
+    left = _unerased(user, recorded)
+    return list(left) if left and _is_unproven_placeholder(user, recorded) else []
+
+
 def is_user_on_file(user_id) -> bool:
     """Does this service's user table still name the person behind *user_id*?"""
-    user = _find_user(user_id)
+    user = find_user(user_id)
     return user is not None and bool(identity_left(user))
 
 
-def identity_left(user) -> list[str]:
-    """Names of the fields of the *user* row that still identify a person.
+def is_erased(user_id, *, lock: bool = False) -> bool:
+    """Was this account erased, and is it still? Then nothing is left to close
+    or to reopen."""
+    from .models import AccountClosureRequest
 
-    The measurement :func:`erase_identity` verifies itself with, for a row whose
-    earlier values are not at hand. Empty: the row was erased.
+    user = find_user(user_id, lock=lock)
+    if user is not None:
+        if _TOMBSTONES["username"].fullmatch(str(getattr(user, "username", ""))):
+            return True
+        if identity_left(user):
+            return False
+    return AccountClosureRequest.objects.filter(
+        user_id=user_id, identity_erased_at__isnull=False,
+    ).exists()
+
+
+def _is_unproven_placeholder(user, recorded=None) -> bool:
+    """Did a host's own strategy probably write the values on *user*?
+
+    Only for an account whose closure recorded nothing (before 0.10.2). It is
+    still deactivated, and its e-mail and phone are not remembered ones.
     """
-    left = _identity_snapshot(user)
-    if left and _is_host_placeholder(user):
-        return []
-    return list(left)
+    from .models import AccountClosureRequest
+
+    if user.is_active or not uses_host_strategy():
+        return False
+    if recorded is None:
+        recorded = recorded_placeholders([user.pk])
+    return (
+        str(user.pk) not in recorded
+        and AccountClosureRequest.objects.filter(
+            user_id=user.pk, identity_erased_at__isnull=False,
+        ).exists()
+        and not is_reregistration(
+            email=getattr(user, "email", None), phone=getattr(user, "phone", None),
+        )
+    )
+
+
+def clear_unproven_placeholder(user_id) -> None:
+    """Put the tombstone over values that cannot be judged.
+
+    Before the strategy of the host runs once more: one that writes the same
+    values every time would leave the row as it is and prove nothing. The
+    account was erased before, so nothing is lost.
+    """
+    user = find_user(user_id)
+    if user is not None and identity_unproven(user):
+        _anonymize_identity(user)
 
 
 def uses_host_strategy() -> bool:
@@ -328,27 +473,15 @@ def uses_host_strategy() -> bool:
     return strategy not in (IDENTITY_ANONYMIZE, IDENTITY_DELETE)
 
 
-def _is_host_placeholder(user) -> bool:
-    """Are the values on *user* what a host's own strategy wrote?
-
-    Their shape is unknown here. What proves it: a closure erased this row and
-    verified it, the row is still deactivated, and its e-mail and phone are not
-    the ones remembered from before that erasure.
-    """
-    from .models import AccountClosureRequest, ReRegistrationHash
-    from .reregistration import is_reregistration
-
-    return (
-        uses_host_strategy()
-        and not user.is_active
-        and AccountClosureRequest.objects.filter(
-            user_id=user.pk, identity_erased_at__isnull=False,
-        ).exists()
-        and ReRegistrationHash.objects.filter(user_id_was=str(user.pk)).exists()
-        and not is_reregistration(
-            email=getattr(user, "email", None), phone=getattr(user, "phone", None),
-        )
-    )
+def placeholder_record(user_id) -> dict:
+    """What an erasure just left on the row, for ``identity_placeholder``."""
+    user = find_user(user_id)
+    if user is None:
+        return {}
+    return {
+        name: compute_hash(name, str(value))
+        for name, value in _identity_snapshot(user).items()
+    }
 
 
 def _anonymize_identity(user) -> None:
@@ -388,9 +521,10 @@ def erase_identity(user_id) -> str:
     * a dotted path to ``erase(user) -> None`` for a host with its own
       identity model.
 
-    Whatever ran, the result is verified: if an identifying field survives,
-    this raises. A no-op ``anonymize()`` reporting success is precisely the
-    defect being closed, so success here is measured, not trusted.
+    Whatever ran, the result is verified: if an earlier value survives in any
+    identifying field, this raises and the row stays as it was. A no-op
+    ``anonymize()`` reporting success is precisely the defect being closed, so
+    success here is measured, not trusted.
     """
     User = get_user_model()
     user = User.objects.filter(pk=user_id).first()
@@ -400,22 +534,22 @@ def erase_identity(user_id) -> str:
         return "already_erased"
 
     strategy = str(gdpr_settings.PRIMARY_IDENTITY_ERASURE or IDENTITY_ANONYMIZE)
-    before = _identity_snapshot(user)
+    before = {str(value).strip().casefold() for value in _unerased(user).values()}
 
-    if strategy == IDENTITY_ANONYMIZE:
-        _anonymize_identity(user)
-    elif strategy == IDENTITY_DELETE:
-        user.delete()
-    else:
-        from django.utils.module_loading import import_string
+    with transaction.atomic():
+        if strategy == IDENTITY_ANONYMIZE:
+            _anonymize_identity(user)
+        elif strategy == IDENTITY_DELETE:
+            user.delete()
+        else:
+            from django.utils.module_loading import import_string
 
-        import_string(strategy)(user)
+            import_string(strategy)(user)
 
-    after = User.objects.filter(pk=user_id).first()
-    if after is not None:
+        after = User.objects.filter(pk=user_id).first()
         survived = [
-            name for name, value in before.items()
-            if getattr(after, name, None) == value
+            name for name, value in (_identity_snapshot(after) if after else {}).items()
+            if str(value).strip().casefold() in before
         ]
         if survived:
             raise RuntimeError(

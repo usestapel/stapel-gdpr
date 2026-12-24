@@ -81,7 +81,7 @@ class ErasureRequestAdmin(StapelModelAdmin):
     list_filter  = ('state', 'subject_type', 'origin')
     search_fields = ('subject_key', 'correlation_id', 'workspace_id')
     inlines = [ErasurePartInline, SubprocessorObligationInline]
-    readonly_fields = ('mirror_problems_label',)
+    readonly_fields = ('mirror_problems_label', 'identity_problem_label')
 
     @admin.display(description='Outcome', ordering='state')
     def outcome_label(self, obj) -> str:
@@ -100,6 +100,10 @@ class ErasureRequestAdmin(StapelModelAdmin):
     @admin.display(description='Identity copies not proven erased')
     def mirror_problems_label(self, obj) -> str:
         return '; '.join(obj.mirror_problems) or '—'
+
+    @admin.display(description='User row not erased')
+    def identity_problem_label(self, obj) -> str:
+        return obj.identity_problem or '—'
 
 
 @admin.register(MirrorReceipt)

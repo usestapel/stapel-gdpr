@@ -364,7 +364,7 @@
     "/gdpr/api/v1/erasures": {
       "post": {
         "operationId": "gdpr_api_v1_erasures_create",
-        "description": "Opens an erasure for a subject the host has already removed from its UI: one receipt slot per data owner that claims this subject type, a purge SLA in `due_at`, and a `gdpr.erasure.requested` action. Authorization is the host's `ERASURE_AUTHORIZER` callable; the default is staff only. An `account` whose user row still identifies a person is refused with `error.400.gdpr.unknown_subject_type`: it is erased by closing it (`POST /user/account/close`). One that is already erased is accepted, and its data owners are asked again.\n\n**Permissions:** `IsAuthenticated, AccountNotClosed`",
+        "description": "Opens an erasure for a subject the host has already removed from its UI: one receipt slot per data owner that claims this subject type, a purge SLA in `due_at`, and a `gdpr.erasure.requested` action. Authorization is the host's `ERASURE_AUTHORIZER` callable; the default is staff only. An `account` whose user row still identifies a person is refused with `error.400.gdpr.unknown_subject_type`: it is erased by closing it (`POST /user/account/close`). One that is already erased, and a guest without e-mail and phone, is accepted, and the data owners are asked.\n\n**Permissions:** `IsAuthenticated, AccountNotClosed`",
         "summary": "Request erasure of one subject",
         "tags": [
           "GDPR"
@@ -445,6 +445,7 @@
             },
             "description": "",
             "x-stapel-errors": [
+              "error.409.gdpr.closure_already_pending",
               "error.409.gdpr.legal_hold"
             ]
           },
@@ -522,7 +523,8 @@
                       ],
                       "mirror_problems": [
                         "identity_mirror: no receipt from chat"
-                      ]
+                      ],
+                      "identity_problem": "user row: username not erased"
                     }
                   }
                 }
@@ -690,7 +692,8 @@
                         ],
                         "mirror_problems": [
                           "identity_mirror: no receipt from chat"
-                        ]
+                        ],
+                        "identity_problem": "user row: username not erased"
                       }
                     ]
                   }
@@ -1582,6 +1585,11 @@
             "example": [
               "identity_mirror: no receipt from chat"
             ]
+          },
+          "identity_problem": {
+            "type": "string",
+            "description": "Why the user row itself keeps an account erasure from completing, naming the fields and no values; empty when it does not. The outcome is then incomplete",
+            "example": "user row: username not erased"
           }
         },
         "required": [

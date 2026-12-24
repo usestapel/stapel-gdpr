@@ -819,6 +819,9 @@ def test_the_migration_reverses_and_leaves_a_deleting_row_due(settings, user, pr
     loader = MigrationLoader(connection)
     migration = loader.get_migration("gdpr", "0008_closure_erasure_retry")
     before = loader.project_state([("gdpr", "0007_export_cleanup_pending")])
+    # Its column goes first: SQLite rebuilds the table from the older state.
+    later = loader.get_migration("gdpr", "0010_closure_identity_placeholder")
+    before_later = loader.project_state([("gdpr", "0009_mirror_receipts")])
     table = AccountClosureRequest._meta.db_table
 
     def columns():
@@ -831,12 +834,17 @@ def test_the_migration_reverses_and_leaves_a_deleting_row_due(settings, user, pr
     current = columns()
 
     with connection.schema_editor() as editor:
+        later.unapply(before_later.clone(), editor)
+    assert current - columns() == {"identity_placeholder"}
+    with connection.schema_editor() as editor:
         migration.unapply(before.clone(), editor)
-    assert {c for c in current if c.startswith("erasure_")} | {"issuer_unconfirmed"} == (
-        current - columns()
-    )
+    assert {c for c in current if c.startswith("erasure_")} | {
+        "issuer_unconfirmed", "identity_placeholder",
+    } == current - columns()
     with connection.schema_editor() as editor:
         migration.apply(before.clone(), editor)
+    with connection.schema_editor() as editor:
+        later.apply(before_later.clone(), editor)
     assert columns() == current
 
     process_expired_grace_periods()

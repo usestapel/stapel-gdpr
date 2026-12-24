@@ -12,7 +12,8 @@ reported ``deleted``. Each line names the newest erasure of such an account:
     request=17 account=<user id> state=deleted completed=2026-01-02T03:04:05+00:00 fields=email,username active=yes last_login=2026-02-01T10:00:00+00:00
 
 ``fields`` are names, never values. ``active=yes`` with a later ``last_login``
-means that somebody uses the account: re-driving the erasure closes it at once.
+means that somebody uses the account. An old or empty ``last_login`` does not
+mean that nobody does: it is stamped on sign-in, not when a token is refreshed.
 
 An erasure without a closure that is still open is listed too (``state=erasing``
 or ``timeout``): it cannot complete while the row is there. An account with an
@@ -21,12 +22,14 @@ open closure is only counted: the closure erases it.
 At most ``--limit`` erasures are listed (default 1000, ``0`` for all); the
 counts always cover everything. Only the user table of THIS service is read.
 
+Accounts erased by a host's own ``PRIMARY_IDENTITY_ERASURE`` before 0.10.2 whose
+rows cannot be judged are counted, not listed. A guest without e-mail and phone
+is not a person here.
+
 Exit codes: 0 — nothing is listed; 3 — at least one is.
 """
 import json
 
-from django.contrib.auth import get_user_model
-from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand
 from django.db.models import Q
 
@@ -60,7 +63,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         limit = max(options['limit'], 0)
-        checked = found = closing = last = 0
+        checked = found = closing = unproven = last = 0
         listed = []
         erasures = ErasureRequest.objects.filter(subject_type=SUBJECT_ACCOUNT)
         judged = erasures.filter(
@@ -74,7 +77,8 @@ class Command(BaseCommand):
                 'subject_key', 'pk',
             ):
                 newest[key] = pk
-            users = self._users(keys)
+            users = lifecycle.users_by_key(keys)
+            recorded = lifecycle.recorded_placeholders(user.pk for user in users.values())
             pending = {pk for pk in AccountClosureRequest.objects.filter(
                 user_id__in=[user.pk for user in users.values()], status__in=[
                     AccountClosureRequest.STATUS_GRACE, AccountClosureRequest.STATUS_DELETING,
@@ -85,8 +89,11 @@ class Command(BaseCommand):
                     continue  # the newest erasure of an account speaks for it
                 checked += 1
                 user = users.get(request.subject_key)
-                fields = lifecycle.identity_left(user) if user is not None else []
+                if user is None:
+                    continue
+                fields = lifecycle.identity_left(user, recorded)
                 if not fields:
+                    unproven += bool(lifecycle.identity_unproven(user, recorded))
                     continue
                 if user.pk in pending:
                     closing += 1
@@ -99,6 +106,7 @@ class Command(BaseCommand):
         if options['json']:
             self.stdout.write(json.dumps({
                 'checked': checked, 'found': found, 'closure_open': closing,
+                'unproven': unproven,
                 'truncated': truncated, 'erasures': listed,
             }))
         else:
@@ -112,21 +120,18 @@ class Command(BaseCommand):
                 + (f' ({truncated} not listed, raise --limit)' if truncated else '')
                 + f'; left to an open closure: {closing}'
             )
+            if unproven:
+                notes.write(
+                    f'cannot be judged: {unproven} (erased by a PRIMARY_IDENTITY_ERASURE '
+                    'callable before 0.10.2 recorded what it leaves)'
+                )
+            if not checked:
+                notes.write(
+                    "no account erasure is on record. If this service's own tables were "
+                    'restored from a backup, that says nothing about the accounts.'
+                )
         if found:
             raise SystemExit(EXIT_FOUND)
-
-    @staticmethod
-    def _users(keys) -> dict:
-        """User rows by the subject key that names them."""
-        User = get_user_model()
-        ids = {}
-        for key in keys:
-            try:
-                ids[key] = User._meta.pk.to_python(key)
-            except (ValueError, ValidationError):
-                continue  # not a user id
-        rows = User.objects.in_bulk(set(ids.values()))
-        return {key: rows[pk] for key, pk in ids.items() if pk in rows}
 
     @staticmethod
     def _entry(request, user, fields) -> dict:

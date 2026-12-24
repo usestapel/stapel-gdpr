@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "gdpr.erasure.open",
-  "description": "Open an erasure for one subject, from a service that is NOT this one. The owner that detects the need (a retention purge in stapel-recordings, a host's delete view in another service) cannot reach GDPROrchestrator.request_erasure in-process, and this is the fire-and-forget half of the answer: it opens the same request, with the same per-owner receipt slots and the same purge SLA, that POST /erasures opens. Nothing comes back — a caller that needs the request id synchronously calls the gdpr.erasure.request Function instead. Authorization is NOT re-checked here: reaching the bus is the credential, exactly as for every other Action, so the emitting service owns the ownership question the way the ERASURE_AUTHORIZER seam owns it on the HTTP path. Delivery is at-least-once, so send idempotency_key: a repeat of the same key returns the request that already exists rather than minting a second erasure for one subject. An account whose user row still identifies a person is closed at once by this, without a grace period.",
+  "description": "Open an erasure for one subject, from a service that is NOT this one. The owner that detects the need (a retention purge in stapel-recordings, a host's delete view in another service) cannot reach GDPROrchestrator.request_erasure in-process, and this is the fire-and-forget half of the answer: it opens the same request, with the same per-owner receipt slots and the same purge SLA, that POST /erasures opens. Nothing comes back — a caller that needs the request id synchronously calls the gdpr.erasure.request Function instead. Authorization is NOT re-checked here: reaching the bus is the credential, exactly as for every other Action, so the emitting service owns the ownership question the way the ERASURE_AUTHORIZER seam owns it on the HTTP path. Delivery is at-least-once, so send idempotency_key: a repeat of the same key returns the request that already exists rather than minting a second erasure for one subject. An account whose user row still identifies a person is closed at once by this, without a grace period. An active one is refused unless close_active_account is true.",
   "type": "object",
   "required": ["subject_type", "subject_key"],
   "properties": {
@@ -10,7 +10,8 @@
     "workspace_id":    { "type": "string", "description": "Workspace the subject belongs to, for owners that partition their stores by it." },
     "requested_by":    { "type": "string", "description": "User id of whoever asked, when a person did. Empty for platform-initiated erasures." },
     "origin":          { "type": "string", "enum": ["user", "dsar", "inactivity", "restore_requeue", "admin"], "description": "Why this erasure exists. Defaults to \"user\"." },
-    "idempotency_key": { "type": "string", "maxLength": 128, "description": "De-duplication key, unique across erasures. Same key = same request. Empty opts out, which under at-least-once delivery means a redelivery opens a second erasure for the same subject." }
+    "idempotency_key": { "type": "string", "maxLength": 128, "description": "De-duplication key, unique across erasures. Same key = same request. Empty opts out, which under at-least-once delivery means a redelivery opens a second erasure for the same subject." },
+    "close_active_account": { "type": "boolean", "description": "Erase the account even though it is active, that is, may be in use. Without it an active account is refused. The message is then logged and dropped." }
   },
   "additionalProperties": false
 }

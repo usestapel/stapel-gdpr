@@ -352,7 +352,7 @@ class TestRequeueAfterRestore:
         out = StringIO()
         call_command(
             "gdpr_requeue_after_restore",
-            restored_from=timezone.now().isoformat(),
+            restored_from=timezone.now().isoformat(), confirm_no_later_erasures=True,
             stdout=out,
         )
         clone = ErasureRequest.objects.get(source_request=source)
@@ -370,7 +370,10 @@ class TestRequeueAfterRestore:
         self._completed("rec-1")
         stamp = timezone.now().isoformat()
         for _ in range(2):
-            call_command("gdpr_requeue_after_restore", restored_from=stamp, stdout=StringIO())
+            call_command(
+                "gdpr_requeue_after_restore", restored_from=stamp,
+                confirm_no_later_erasures=True, stdout=StringIO(),
+            )
         assert ErasureRequest.objects.filter(
             origin=ErasureRequest.ORIGIN_RESTORE_REQUEUE,
         ).count() == 1
@@ -383,11 +386,13 @@ class TestRequeueAfterRestore:
         self._completed("rec-1")
         call_command(
             "gdpr_requeue_after_restore",
-            restored_from=timezone.now().isoformat(), stdout=StringIO(),
+            restored_from=timezone.now().isoformat(), confirm_no_later_erasures=True,
+            stdout=StringIO(),
         )
         call_command(
             "gdpr_requeue_after_restore",
             restored_from=(timezone.now() + timedelta(hours=2)).isoformat(),
+            confirm_no_later_erasures=True,
             stdout=StringIO(),
         )
         assert ErasureRequest.objects.filter(
@@ -402,7 +407,8 @@ class TestRequeueAfterRestore:
         self._completed("rec-old", completed_at=timezone.now() - timedelta(days=10))
         call_command(
             "gdpr_requeue_after_restore",
-            restored_from=timezone.now().isoformat(), stdout=StringIO(),
+            restored_from=timezone.now().isoformat(), confirm_no_later_erasures=True,
+            stdout=StringIO(),
         )
         assert not ErasureRequest.objects.filter(
             origin=ErasureRequest.ORIGIN_RESTORE_REQUEUE,
@@ -425,6 +431,7 @@ class TestRequeueAfterRestore:
         call_command(
             "gdpr_requeue_after_restore",
             restored_from=timezone.now().isoformat(), dry_run=True, stdout=out,
+            confirm_no_later_erasures=True,
         )
         assert "would re-queue" in out.getvalue()
         assert not ErasureRequest.objects.filter(

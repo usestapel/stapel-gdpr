@@ -98,6 +98,7 @@ class ErasureStatusDTO:
         unreceipted_owners: Owners still blocking completion. Example: ["media"]
         unanswered_owners: Owners that never answered — the subset that went silent rather than reporting a failure. Example: ["media"]
         mirror_problems: Why copies of the user row kept by other services are not all proven erased, naming the services. Example: ["identity_mirror: no receipt from chat"]
+        identity_problem: Why the user row itself keeps an account erasure from completing, naming the fields and no values; empty when it does not. The outcome is then incomplete. Example: user row: username not erased
     """
     request_id: int
     subject_type: str
@@ -116,6 +117,7 @@ class ErasureStatusDTO:
     unreceipted_owners: list[str] = field(default_factory=list)
     unanswered_owners: list[str] = field(default_factory=list)
     mirror_problems: list[str] = field(default_factory=list)
+    identity_problem: str = ''
 
 
 @dataclass

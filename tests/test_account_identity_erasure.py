@@ -5,6 +5,7 @@ way to erase an ``account`` left e-mail, phone and username in place and
 reported ``deleted``. These tests hold all of them to one invariant, read from
 the row: no report says deleted or complete while the row has an identity.
 """
+import functools
 import json
 import uuid
 from datetime import timedelta
@@ -19,8 +20,7 @@ from django.utils import timezone
 from stapel_core.comm import FunctionCallError, emit, subscribe_action
 from stapel_core.gdpr import GDPRProvider, gdpr_registry
 
-from stapel_gdpr import lifecycle
-from stapel_gdpr.client import request_erasure
+from stapel_gdpr import client, lifecycle
 from stapel_gdpr.models import (
     AccountClosureRequest,
     ErasurePart,
@@ -31,6 +31,9 @@ from stapel_gdpr.models import (
 from stapel_gdpr.orchestrator import gdpr_orchestrator
 from stapel_gdpr.tasks import process_expired_grace_periods, sweep_deletion_deadlines
 from tests.support import gdpr_conf, revoked_users
+
+#: The accounts here are active, and these tests are not about that.
+request_erasure = functools.partial(client.request_erasure, close_active_account=True)
 
 DELETED = ErasureRequest.STATE_DELETED
 COMPLETE = ErasureRequest.OUTCOME_COMPLETE
@@ -120,12 +123,12 @@ def _restore(person):
     get_user_model().objects.filter(pk=person.pk).update(**fields)
 
 
-def _requeue():
+def _requeue(**options):
     out, err = StringIO(), StringIO()
-    call_command(
-        "gdpr_requeue_after_restore", restored_from=timezone.now().isoformat(),
-        stdout=out, stderr=err,
-    )
+    options = {
+        "restored_from": (timezone.now() - timedelta(hours=1)).isoformat(), "yes": True, **options,
+    }
+    call_command("gdpr_requeue_after_restore", stdout=out, stderr=err, **options)
     return out.getvalue() + err.getvalue()
 
 
@@ -186,7 +189,9 @@ def _by_client(person):
 
 
 def _by_action(person):
-    emit("gdpr.erasure.open", {"subject_type": "account", "subject_key": str(person.pk)})
+    emit("gdpr.erasure.open", {
+        "subject_type": "account", "subject_key": str(person.pk), "close_active_account": True,
+    })
 
 
 def _by_function(person):
@@ -194,6 +199,7 @@ def _by_function(person):
 
     call("gdpr.erasure.request", {
         "subject_type": "account", "subject_key": str(person.pk), "origin": "dsar",
+        "close_active_account": True,
     })
 
 
@@ -203,6 +209,7 @@ def _by_redrive(person):
     gdpr_orchestrator.request_erasure(
         source.subject_type, source.subject_key, workspace_id=source.workspace_id,
         requested_by=source.requested_by, origin="admin", source_request=source,
+        close_active_account=True,
     )
 
 
@@ -437,11 +444,13 @@ class TestImmediateClosure:
         source = _falsely_deleted(person)
         gdpr_orchestrator.request_erasure(
             "account", str(person.pk), origin="admin", source_request=source,
+            close_active_account=True,
         )
         _restore(person)
         with pytest.raises(IntegrityError), transaction.atomic():
             gdpr_orchestrator.request_erasure(
                 "account", str(person.pk), origin="admin", source_request=source,
+                close_active_account=True,
             )
         assert AccountClosureRequest.objects.count() == 1
         assert _row(person).is_active
@@ -503,6 +512,7 @@ class TestMeasured:
 
         gdpr_orchestrator.request_erasure(
             "account", str(person.pk), origin="admin", source_request=report,
+            close_active_account=True,
         )
         sweep_deletion_deadlines()
         report.refresh_from_db()
@@ -729,8 +739,8 @@ class TestAudit:
         self, person, user, django_assert_num_queries,
     ):
         _falsely_deleted(person)
-        with django_assert_num_queries(5):
+        with django_assert_num_queries(6):
             _audit()
         _falsely_deleted(user)
-        with django_assert_num_queries(5):
+        with django_assert_num_queries(6):
             _audit()

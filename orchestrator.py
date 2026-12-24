@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import NamedTuple, Union
 
 from django.conf import settings
-from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
@@ -646,17 +645,20 @@ class GDPROrchestrator:
         seam resolves, which aborts the whole transaction — a closure that
         leaves every pre-closure access token alive is the defect this
         refuses to record.
+
+        Raises ``ValueError``: ``legal_hold``, or ``closure_already_pending``
+        when another closure is open or has just erased the account.
         """
         if LegalHold.is_held(user_id):
             raise ValueError('legal_hold')
-        if AccountClosureRequest.objects.filter(
-            user_id=user_id, status__in=[AccountClosureRequest.STATUS_GRACE, AccountClosureRequest.STATUS_DELETING]
-        ).exists():
-            raise ValueError('closure_already_pending')
 
         from stapel_core.comm import mutate_and_emit
 
         with mutate_and_emit() as emit:
+            # One closure per account: whoever opens one holds the user row.
+            erased = lifecycle.is_erased(user_id, lock=True)
+            if erased or self._has_open_closure(user_id):
+                raise ValueError('closure_already_pending')
             closure = AccountClosureRequest.objects.create(
                 user_id=user_id,
                 trigger=trigger,
@@ -692,6 +694,9 @@ class GDPROrchestrator:
         Mutation and emit are ONE outbox unit via ``mutate_and_emit()``: a
         failing emit rolls the cancellation back rather than leaving a
         reactivated account nobody downstream was told about.
+
+        An account that another closure has erased is not reopened:
+        ``ValueError('no_active_closure')``, as without a closure.
         """
         from stapel_core.comm import mutate_and_emit
 
@@ -700,7 +705,7 @@ class GDPROrchestrator:
             closure = AccountClosureRequest.objects.select_for_update().filter(
                 user_id=user_id, status=AccountClosureRequest.STATUS_GRACE
             ).first()
-            if not closure:
+            if not closure or lifecycle.is_erased(user_id, lock=True):
                 raise ValueError('no_active_closure')
             closure.status       = AccountClosureRequest.STATUS_CANCELLED
             closure.cancelled_at = timezone.now()
@@ -1021,6 +1026,7 @@ class GDPROrchestrator:
                     return
 
         if closure.identity_erased_at is None:
+            lifecycle.clear_unproven_placeholder(user_id)
             # Re-registration hashes must be captured BEFORE erasure destroys
             # the identifiers.
             self._store_reregistration_hashes(user_id)
@@ -1050,6 +1056,7 @@ class GDPROrchestrator:
                         erasure_next_attempt_at=timezone.now() + ERASURE_CLAIM_TTL,
                     )
                     lifecycle.erase_identity(user_id)
+                    self._record_placeholder(closure)
             except _ClaimLost:
                 raise
             except Exception as e:
@@ -1109,7 +1116,8 @@ class GDPROrchestrator:
             # Every owner answered and the erasure still cannot be certified.
             undeclared = mirrors.undeclared_for(erasure, registry)
             self._record_attempt_failure(closure, claim, (
-                {'registry': 'NotCertifiable'} if registry.problems
+                {'primary_identity': 'NotErased'} if lifecycle.unerased_fields(closure.user_id)
+                else {'registry': 'NotCertifiable'} if registry.problems
                 else dict.fromkeys(undeclared, 'NotDeclared') or {'receipts': 'NotCertifiable'}
             ))
             return
@@ -1282,6 +1290,7 @@ class GDPROrchestrator:
         restored_from=None,
         note: str = '',
         idempotency_key: str = '',
+        close_active_account: bool = False,
     ) -> ErasureRequest:
         """Open an erasure for one subject and dispatch it to its owners.
 
@@ -1297,14 +1306,19 @@ class GDPROrchestrator:
         closure revokes sessions, keeps the re-registration hashes and erases
         the identity, so this call opens one without a grace period and runs it
         at once; what it could not finish, the worker retries like any closure.
-        When the row is already erased, or not in this service, the owners are
-        asked again without a closure.
+        When the row is already erased, not in this service, or a guest's
+        without e-mail and phone, the owners are asked without a closure.
+
+        **An active account is refused** (``ValueError('account_active')``)
+        unless *close_active_account* is True: somebody may be using it, and
+        this cannot be undone.
 
         Raises ``ValueError('unknown_subject_type')`` for a type outside
         ``STAPEL_GDPR["SUBJECT_TYPES"]`` — a typo'd subject would otherwise
         produce a request no owner can ever answer, which looks exactly like
-        an owner that went silent. For an account also ``legal_hold``, and
-        ``closure_already_pending`` when an open closure is going to erase it.
+        an owner that went silent. For an account also ``legal_hold``,
+        ``account_active``, and ``closure_already_pending`` when an open closure
+        is going to erase it.
 
         ``idempotency_key`` is for callers that reach this from ANOTHER
         service (``gdpr.erasure.open`` / ``gdpr.erasure.request``): a repeat
@@ -1337,17 +1351,20 @@ class GDPROrchestrator:
 
         registry = data_owner_report()
         close_account = False
-        if subject_type == SUBJECT_ACCOUNT and closure is None:
-            if self._is_held(subject_key):
-                raise ValueError('legal_hold')
-            close_account = lifecycle.is_user_on_file(subject_key)
+        bare_account = subject_type == SUBJECT_ACCOUNT and closure is None
+        if bare_account and self._is_held(subject_key):
+            raise ValueError('legal_hold')
         correlation_id = correlation_id or str(uuid_lib.uuid4())
 
         try:
             with mutate_and_emit() as emit:
-                if close_account:
+                if bare_account and lifecycle.unerased_fields(subject_key, lock=True):
+                    # Decided under the lock on the user row, so that two calls
+                    # for one account cannot both find it open.
+                    close_account = True
                     closure = self._open_immediate_closure(
                         emit, subject_key, correlation_id, origin, registry,
+                        close_active_account=close_active_account,
                     )
                 request = ErasureRequest.objects.create(
                     subject_type=subject_type,
@@ -1409,19 +1426,23 @@ class GDPROrchestrator:
             return False  # not a user id
 
     @staticmethod
-    def _open_immediate_closure(emit, user_id: UserId, correlation_id: str, origin: str,
-                                registry) -> AccountClosureRequest:
+    def _has_open_closure(user_id: UserId) -> bool:
+        return AccountClosureRequest.objects.filter(user_id=user_id, status__in=[
+            AccountClosureRequest.STATUS_GRACE, AccountClosureRequest.STATUS_DELETING,
+        ]).exists()
+
+    def _open_immediate_closure(self, emit, user_id: UserId, correlation_id: str, origin: str,
+                                registry, *, close_active_account: bool) -> AccountClosureRequest:
         """Close an account that somebody ordered erased: no grace to cancel.
 
-        The first half of :meth:`initiate_closure`, in the caller's transaction,
-        with the closure ``deleting`` and due from the start.
+        The first half of :meth:`initiate_closure`, in the caller's transaction
+        and under its lock on the user row, with the closure ``deleting`` and
+        due from the start.
         """
-        # Two requests for one account must not both find it open.
-        get_user_model().objects.select_for_update().filter(pk=user_id).first()
-        if AccountClosureRequest.objects.filter(user_id=user_id, status__in=[
-            AccountClosureRequest.STATUS_GRACE, AccountClosureRequest.STATUS_DELETING,
-        ]).exists():
+        if self._has_open_closure(user_id):
             raise ValueError('closure_already_pending')
+        if not close_active_account and lifecycle.is_user_active(user_id):
+            raise ValueError('account_active')
         trigger = {
             ErasureRequest.ORIGIN_INACTIVITY: AccountClosureRequest.TRIGGER_INACTIVITY,
             ErasureRequest.ORIGIN_ADMIN: AccountClosureRequest.TRIGGER_PLATFORM,
@@ -1921,7 +1942,7 @@ class GDPROrchestrator:
             )
 
         if (closure is None and request.subject_type == SUBJECT_ACCOUNT
-                and lifecycle.is_user_on_file(request.subject_key)):
+                and lifecycle.unerased_fields(request.subject_key, lock=True)):
             # Opened by a release that left the user row alone, or the row came
             # back since. Never erased from here: the account may be in use.
             logger.warning(
@@ -1961,9 +1982,9 @@ class GDPROrchestrator:
         Its identity was erased when the local work ended; the owners may have
         taken days since, and a restore or a sync can have written it back. Then
         it is erased again, unless the account is active: the worker marks that
-        one stuck. A host's own strategy is verified when it runs, not here.
+        one stuck.
         """
-        if lifecycle.uses_host_strategy() or not lifecycle.is_user_on_file(closure.user_id):
+        if not lifecycle.unerased_fields(closure.user_id, lock=True):
             return True
         if lifecycle.is_user_active(closure.user_id):
             logger.warning(
@@ -1973,7 +1994,9 @@ class GDPROrchestrator:
             return False
         try:
             with transaction.atomic():
+                lifecycle.clear_unproven_placeholder(closure.user_id)
                 lifecycle.erase_identity(closure.user_id)
+                GDPROrchestrator._record_placeholder(closure)
         except Exception as e:
             logger.error(
                 'GDPR primary identity erasure failed [closure=%s error=%s]',
@@ -1981,6 +2004,13 @@ class GDPROrchestrator:
             )
             return False
         return True
+
+    @staticmethod
+    def _record_placeholder(closure: AccountClosureRequest) -> None:
+        """Remember what the erasure left on the row, in its transaction."""
+        AccountClosureRequest.objects.filter(pk=closure.pk).update(
+            identity_placeholder=lifecycle.placeholder_record(closure.user_id),
+        )
 
     def _store_reregistration_hashes(self, user_id: UserId) -> None:
         """Persist salted hashes of the user's identifiers before erasure."""

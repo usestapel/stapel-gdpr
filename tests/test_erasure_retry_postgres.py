@@ -204,7 +204,9 @@ def test_two_requests_for_one_account_open_one_closure(user, slow):
 
     def ask():
         try:
-            gdpr_orchestrator.request_erasure("account", str(user.pk), origin="admin")
+            gdpr_orchestrator.request_erasure(
+                "account", str(user.pk), origin="admin", close_active_account=True,
+            )
         except ValueError as exc:
             refused.append(str(exc))
 
@@ -220,9 +222,50 @@ def test_one_key_delivered_twice_at_once_is_one_account_erasure(user, slow):
 
     def ask():
         opened.append(gdpr_orchestrator.request_erasure(
-            "account", str(user.pk), idempotency_key="k",
+            "account", str(user.pk), idempotency_key="k", close_active_account=True,
         ).pk)
 
     _run_together(ask, ask)
     assert len(opened) == 2 and len(set(opened)) == 1
     assert AccountClosureRequest.objects.count() == 1
+
+
+@pytest.mark.parametrize("first", ["erasure", "closure"])
+def test_an_erasure_and_a_closure_by_the_user_leave_one_closure(
+    user, providers, first, monkeypatch,  # noqa: F811
+):
+    """Whoever locks the user row second finds the closure of the first."""
+    locked = threading.Event()
+    set_active = lifecycle.set_active
+
+    def slow_set_active(*args, **kwargs):  # inside the first transaction
+        locked.set()
+        time.sleep(0.5)
+        return set_active(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "set_active", slow_set_active)
+    refused = []
+
+    def erase():
+        gdpr_orchestrator.request_erasure("account", str(user.pk), close_active_account=True)
+
+    def close():
+        gdpr_orchestrator.initiate_closure(user.pk)
+
+    def second(fn):
+        def run():
+            assert locked.wait(timeout=20)
+            try:
+                fn()
+            except ValueError as exc:
+                refused.append(str(exc))
+        return run
+
+    a, b = (erase, close) if first == "erasure" else (close, erase)
+    _run_together(a, second(b))
+    assert refused == ["closure_already_pending"]
+    closure = AccountClosureRequest.objects.get()
+    assert closure.status == (
+        AccountClosureRequest.STATUS_DELETED if first == "erasure"
+        else AccountClosureRequest.STATUS_GRACE
+    )
