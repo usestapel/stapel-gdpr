@@ -21,7 +21,7 @@ Stapel ground rules apply: modules never import each other; all cross-module com
 | Timed-out erasure re-drive | `manage.py gdpr_redrive_timeouts [--dry-run] [--subject-type T] [--limit N]`, `GDPROrchestrator.redrive_timed_out` | Resets unanswered parts of TIMEOUT requests, re-emits `gdpr.erasure.requested` (and, once the local work is done, `user.deleted`) under the same correlation id, finalizes on the last receipt. Idempotent: only rows still in TIMEOUT, under a row lock. A late receipt that completes a TIMEOUT request also finalizes it |
 | Unfinished account erasure | `process_expired_grace_periods`, `manage.py gdpr_stuck_erasures [--pending \| --redrive CLOSURE_ID [--erase-active-user]]`, `GDPROrchestrator.redrive_closure`, `gdpr.erasure.stuck`, `ACCOUNT_CLOSURE_PROCESSING_ENABLED`, `metrics.py` | A closure left in `deleting` is retried with backoff up to `ERASURE_MAX_ATTEMPTS`, then marked stuck (`erasure_stuck_at`, status unchanged) until an operator re-drives it — see [Unfinished erasures](#unfinished-erasures) |
 | Backup restore re-queue | `manage.py gdpr_requeue_after_restore --restored-from <iso> [--dry-run] [--yes] [--confirm-no-later-erasures]` | The one operation that silently undoes a completed erasure. Idempotent by construction: the clone FKs its source and `(origin, source_request)` is unique. Exit code 1 while an account is on file, 2 for a refusal; see [After a backup restore](#after-a-backup-restore) |
-| Account identity audit | `manage.py gdpr_audit_account_identity [--ids-only \| --json] [--limit N]` | Read-only: account erasures whose user row still holds an e-mail, phone or user name. Exit codes: `0` nothing listed, `3` at least one |
+| Account identity audit | `manage.py gdpr_audit_account_identity [--ids-only \| --json] [--limit N]` | Read-only: account erasures whose user row still holds an e-mail, phone or user name. Exit codes: `0` nothing listed, `3` at least one. Accounts that "cannot be judged" are counted, not listed, and do not change the code |
 | Legal hold (Art. 17(3)) | `LegalHold` model, `LegalHold.is_held(user_id)`; Django admin | Blocks `initiate_closure` and `execute_deletion`; held users skipped by grace-period worker and retention cleanup |
 | Re-registration detection | `is_reregistration`, `store_hashes`, `compute_hash` (`reregistration.py`), `ReRegistrationHash` model | One purpose-bound keyed HMAC-SHA256 of normalized email/phone, 24-month retention (`RETENTION = 730 days`); hashes captured automatically before erasure. Rows written around `store_hashes` are `scheme='unverified'`, never match, and are reported by `gdpr.E004` |
 | Background workers | `tasks.py`: `run_data_export`, `sweep_pending_exports`, `process_expired_grace_periods`, `check_inactive_accounts`, `run_retention_cleanup`, `purge_expired_exports`, `reconcile_export_store`, `sweep_deletion_deadlines`, `probe_data_owners`, `sweep_dsar_deadlines`; `get_gdpr_beat_schedule()` | Celery tasks when celery is installed (`stapel-gdpr[celery]`), inline `InlineTask`s otherwise; host composes the beat schedule (or cron) explicitly |
@@ -211,7 +211,8 @@ shows nothing, because it is stamped on sign-in and not when a token is refreshe
 
 **A guest** here is a row with `is_anonymous`, the user name `create_anonymous_user`
 gave it, and nothing in the other fields of stapel-core's `IDENTITY_FIELDS`. It
-names nobody: it keeps its session and can read its own erasure. With an e-mail, a
+names nobody: it stays active and can read its own erasure while its access token is
+valid. stapel-auth deletes its sessions, so a refresh answers 401. With an e-mail, a
 phone, another user name, or for example a first name or an avatar it is an account.
 
 Superusers get no extra protection: `close_active_account` and `--yes` close them
@@ -222,9 +223,19 @@ holds nothing in e-mail, phone and user name but the tombstone, or exactly what
 its closure left there. The closure records that as keyed hashes
 (`identity_placeholder`), so it also works for a host's own
 `PRIMARY_IDENTITY_ERASURE` callable. Such a callable must not leave any of the
-earlier values in any of the three fields, in whatever spelling (case, spaces, the
-format of a phone number); if it does, its changes are rolled back
-and the attempt fails. While the row holds the erasure open, its outcome is
+earlier values in any of the three fields; if it does, its changes are rolled back
+and the attempt fails. Whole values are compared: text without regard to case and
+outer spaces, a phone by its digits with or without a leading `+` and by the user
+model's `normalize_phone`. The national form and the `00` form of an international
+number are not recognised as the same number.
+
+**The callable has to write values that contain nothing of the original**, for
+example ones derived from the primary key. `<email>.deleted`, `deleted-<username>`, a
+plus-tag, a kept local part or a phone inside another string is accepted as erased,
+and the audit does not list it. The other identity fields (`first_name`,
+`last_name`, `bio`, ...) are not measured: clear them too.
+
+While the row holds the erasure open, its outcome is
 `incomplete` and `identity_problem` names the fields.
 `ALLOW_ERASURE_WITHOUT_RECEIPTS` does not waive this. An erasure without a closure
 (0.10.1 opened such) stays open while the row names a person and is not erased

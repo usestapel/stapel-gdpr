@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.2] — 2026-12-24
 
 patch, with **a migration, a new argument (`close_active_account`) and new refusals**:
 an account erasure is not reported `deleted` while the user row still holds an
@@ -36,8 +36,10 @@ or `initiate_closure`.
 For an account whose row is already erased, or that has no row here, the calls ask
 the data owners again as before. The same goes for a **guest**: a row with
 `is_anonymous`, the user name it was created with and every other field of
-stapel-core's `IDENTITY_FIELDS` empty names nobody. Its owners are asked, its
-session goes on, and it can read the report. A guest row with an e-mail, a phone, a
+stapel-core's `IDENTITY_FIELDS` empty names nobody. Its owners are asked, the
+account stays active, and it can read the report while its access token is valid.
+stapel-auth, as a data owner, deletes the guest's sessions, as with 0.10.1: the
+current access token works until it expires, and a refresh answers 401. A guest row with an e-mail, a phone, a
 chosen name, or for example a first name, a bio or an avatar is an account.
 
 ### Fixed
@@ -57,9 +59,13 @@ chosen name, or for example a first name, a bio or an avatar is an account.
 - What an erasure leaves in the e-mail, phone and user name is recorded on the
   closure as keyed hashes. A row that holds anything else later is not erased,
   also when it is an older address of the same person.
-- The result of a host's callable is checked across fields and spellings: an e-mail
-  moved into the user name, or a phone number in another format, has not been
-  erased.
+- The result of a host's callable is checked across the e-mail, phone and user name:
+  an earlier value moved from one of them into another has not been erased. Text is
+  compared without regard to case and outer spaces. A phone is compared by its
+  digits, with or without a leading `+`, and by what the user model's
+  `normalize_phone` makes of it, so spaces, dashes, `(0)`, an extension, `tel:` or a
+  missing `+` make no difference. The national form (`020 7946 1005`, `2079461005`)
+  and the `00` form of `+442079461005` are **not** recognised as the same number.
 - An erasure that the user row holds open has the outcome `incomplete`, and
   `identity_problem` names the fields.
 - An account under a legal hold is refused by these calls: `ValueError`
@@ -113,7 +119,8 @@ chosen name, or for example a first name, a bio or an avatar is an account.
    manage.py gdpr_audit_account_identity
    ```
 
-   Exit code `0`: nothing is listed; `3`: at least one is. `--json` and
+   Exit code `0`: nothing is listed; `3`: at least one is. Accounts that "cannot be
+   judged" are only counted, also with exit code `0`, see "Known limits". `--json` and
    `--ids-only` are for scripts; `--limit` (1000) bounds the list, not the counts.
 4. **Look at each account before you decide.** `active=yes` with a `last_login`
    after the completion means that somebody uses it. An old or empty `last_login`
@@ -167,17 +174,26 @@ again: run the audit after returning.
   the loss once an erasure has completed after the restore.
 - Reports already written are not changed, and their `outcome` stays `complete`
   until the account is re-driven. The audit is what tells.
-- A host's own `PRIMARY_IDENTITY_ERASURE` callable is held to one thing: no earlier
-  e-mail, phone or user name may survive. A new value that it derives from the old
-  one (`old+jane@...`) is taken for a placeholder.
+- **A host that configures its own `PRIMARY_IDENTITY_ERASURE` callable has to make it
+  write values that contain nothing of the original**, for example ones derived from
+  the primary key. The check compares whole values. A placeholder derived from the
+  original is accepted as erased, the report says `deleted`, and the audit does not
+  list it: `<email>.deleted`, `deleted-<username>`, a plus-tag, the local part of the
+  e-mail kept, the phone inside another string, or the phone in national or `00`
+  form. The library's own `anonymize` writes random values.
+- **Only the e-mail, phone and user name are measured.** `first_name`, `last_name`,
+  `bio` and the other identity fields are not: a callable that leaves them, or moves
+  an e-mail or a phone into them, is not detected. `anonymize` clears them.
 - Accounts such a callable erased before this release have no record of what it
   left. The audit counts them as "cannot be judged" when they are inactive and
   hold no e-mail or phone that was remembered for re-registration before an
-  erasure. Hashes stored after the identity of their account was erased are of the
+  erasure. **They do not change the exit code: it is `0` when there is nothing
+  else**, so read the "cannot be judged" line too. Hashes stored after the identity of their account was erased are of the
   placeholder and do not count; stapel-auth stores such. A re-drive runs the
   callable again, over a tombstone, and records the result. An inactive account
   without a recorded time of the erasure (`identity_erased_at`) is listed as a
-  false report.
+  false report; when the callable writes the same values every time, its re-drive
+  stays `erasing`, outcome `incomplete`.
 - **A guest that was erased and signed up later on the same row** is listed by the
   audit as a false report: nothing on record tells the two apart.
   `gdpr_requeue_after_restore --yes` **would close that live account** when the
