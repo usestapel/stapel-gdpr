@@ -122,6 +122,8 @@ jobs:
             tests/test_erasure_rollout.py \
             tests/test_erasure_stuck_signal.py \
             tests/test_erasure_switch.py \
+            tests/test_inactivity_closure.py \
+            tests/test_inactivity_closure_postgres.py \
             tests/test_mirror_receipts.py \
             tests/test_mirror_receipts_postgres.py
 

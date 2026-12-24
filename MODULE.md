@@ -25,8 +25,8 @@ Stapel ground rules apply: modules never import each other; all cross-module com
 | Legal hold (Art. 17(3)) | `LegalHold` model, `LegalHold.is_held(user_id)`; Django admin | Blocks `initiate_closure` and `execute_deletion`; held users skipped by grace-period worker and retention cleanup |
 | Re-registration detection | `is_reregistration`, `store_hashes`, `compute_hash` (`reregistration.py`), `ReRegistrationHash` model | One purpose-bound keyed HMAC-SHA256 of normalized email/phone, 24-month retention (`RETENTION = 730 days`); hashes captured automatically before erasure. Rows written around `store_hashes` are `scheme='unverified'`, never match, and are reported by `gdpr.E004` |
 | Background workers | `tasks.py`: `run_data_export`, `sweep_pending_exports`, `process_expired_grace_periods`, `check_inactive_accounts`, `run_retention_cleanup`, `purge_expired_exports`, `reconcile_export_store`, `sweep_deletion_deadlines`, `probe_data_owners`, `sweep_dsar_deadlines`; `get_gdpr_beat_schedule()` | Celery tasks when celery is installed (`stapel-gdpr[celery]`), inline `InlineTask`s otherwise; host composes the beat schedule (or cron) explicitly |
-| Boot-time configuration checks | `checks.py` (`gdpr.E001/E002/W003/E004/W005/E006/W006/W007/W008/E009/E010/W011/W012/E013/W013/W014/W015/W016/W017/W018/E019/W020/E021/W022/I023/W024/E025/W026`), registered from `apps.ready()` | `manage.py check` fails on a missing/stale data-owner inventory, an owner name no installed library declares (`E009`), an installed owner the inventory omits (`E010`), unverified hash rows, or an export root inside a served root (`E013` — a personal-data archive at an unauthenticated, cacheable URL), and warns on every open escape hatch, every deliberate owner opt-out (`W011`), every subject an owner erases and the host never asks about (`W012`), every owner that stopped answering probes (`W006`), every unacknowledged data-subject request (`W008`), an unnamed export root (`W013` — archives local to whichever process wrote them) peer export slices landing in a served `default_storage` (`W014`), an unwired `AccountClosureGuardMiddleware` (`W015`), and a requested notification type the in-process stapel-notifications does not register (`W016`) |
-| Inactivity closure | `check_inactive_accounts` | 12-month inactivity → closure (`trigger='inactivity'`); warning notifications at 60 and 14 days before |
+| Boot-time configuration checks | `checks.py` (`gdpr.E001/E002/W003/E004/W005/E006/W006/W007/W008/E009/E010/W011/W012/E013/W013/W014/W015/W016/W017/W018/E019/W020/E021/W022/I023/W024/E025/W026/W027/W028/E029`), registered from `apps.ready()` | `manage.py check` fails on a missing/stale data-owner inventory, an owner name no installed library declares (`E009`), an installed owner the inventory omits (`E010`), unverified hash rows, or an export root inside a served root (`E013` — a personal-data archive at an unauthenticated, cacheable URL), and warns on every open escape hatch, every deliberate owner opt-out (`W011`), every subject an owner erases and the host never asks about (`W012`), every owner that stopped answering probes (`W006`), every unacknowledged data-subject request (`W008`), an unnamed export root (`W013` — archives local to whichever process wrote them) peer export slices landing in a served `default_storage` (`W014`), an unwired `AccountClosureGuardMiddleware` (`W015`), and a requested notification type the in-process stapel-notifications does not register (`W016`) |
+| Inactivity closure (off by default) | `check_inactive_accounts`, `inactivity.py`, `InactivityWarning`, `INACTIVITY_CLOSURE_ENABLED`, `gdpr.W027/W028/E029` | 12 months without activity → closure (`trigger='inactivity'`), only after a recorded final warning and only where the host measures activity. See [Inactivity closure](#inactivity-closure) |
 | Microservices completion consumer | `manage.py consume_gdpr_completions` | Consumes `gdpr.export.completed` / `gdpr.delete.completed` bus events |
 
 Public API (`stapel_gdpr.__all__`, lazily imported): `LegalHold`, `gdpr_orchestrator`, `gdpr_settings`, `is_reregistration`, `store_hashes`, `access_state`, `is_access_denied`, `data_owner_report`, `AccountClosureGuardMiddleware`. Everything else is internal.
@@ -53,6 +53,9 @@ Public API (`stapel_gdpr.__all__`, lazily imported): `LegalHold`, `gdpr_orchestr
 | `ERASURE_MAX_ATTEMPTS` | `10` | Failed attempts an account erasure gets before the worker marks it stuck, counted separately for the local work and for silent remote owners. Spaced 15 min doubling to 24 h: ten local failures take about 3.5 days |
 | `ERASURE_RETRY_BATCH` | `100` | Unfinished account erasures one worker run takes, oldest first; `0` = no limit |
 | `ACCOUNT_CLOSURE_PROCESSING_ENABLED` | `True` | Stop switch for account closures — see [Stopping erasures](#stopping-erasures) |
+| `INACTIVITY_CLOSURE_ENABLED` | `False` | Close accounts nobody uses — see [Inactivity closure](#inactivity-closure). Off: the task is not scheduled and does nothing. A value that is not a boolean counts as off (`gdpr.E029`) |
+| `INACTIVITY_ACTIVITY_PROVIDER` | `""` (nobody is closed) | Dotted path to `last_activity(user) -> datetime \| None`. `None`: not known, the account is kept |
+| `INACTIVITY_CLOSURE_VETO` | `""` (no veto) | Dotted path to `veto(user) -> bool \| str`. A true value, a reason included, keeps the account; so does an exception |
 | `SESSION_REVOKER` | `""` (auto-detect) | Dotted path to `revoke(user) -> None`. Unset: stapel-auth's `SessionService.revoke_all`, then a `user.sessions_revoked` subscriber, then a broker transport; with none of those, closure raises `SessionRevocationUnavailable` (HTTP 503) |
 | `PRIMARY_IDENTITY_ERASURE` | `"anonymize"` | What happens to the `users.User` row itself: `anonymize` (scrub in place, keep the pk), `delete`, or a dotted path to `erase(user) -> None`. The result is verified — a strategy that leaves email/phone/username intact raises and the closure stays `deleting` |
 | `DOWNLOAD_TTL_HOURS` | `24` | Lifetime of the single-use export download token; the archive is deleted on consume or expiry |
@@ -635,6 +638,62 @@ An erasure completed in the "not confirmed" case is marked, accepted or not:
 was recorded), the outcome on the status endpoints is `incomplete`,
 `gdpr_stuck_erasures` prints `reported erased, issuer not confirmed: N`, and the
 gauge above counts it. Erase the user row at the issuer by other means.
+
+### Inactivity closure
+
+Off by default. With `INACTIVITY_CLOSURE_ENABLED` on, `check_inactive_accounts`
+runs daily over the active accounts and
+
+1. sends `gdpr.inactivity_warning` 60 days before the 365th day without activity,
+   and a final one 14 days before it. When a day was missed the letter goes on the
+   next run, with the real `days_remaining`;
+2. closes the account (30 days of grace, then the erasure) when it is past the 365
+   days **and** `InactivityWarning.final_sent_at` is at least 14 days old. That
+   time is written only after `request_notification` returned `True`;
+3. sends `gdpr.inactivity_closed`.
+
+Activity is the newest of `last_login`, a cancelled closure and the answer of the
+provider. A letter counts only while there is no activity after it.
+
+**The provider is required.** `last_login` moves on a sign-in, not when a token is
+refreshed, so by itself it says nothing about a person who stays signed in, and
+this module does not read another module's sessions. With stapel-auth in the same
+project (0.58.0: `last_used_at` moves on every refresh):
+
+```python
+from django.db.models import Max
+from stapel_auth.models import UserSession
+
+def last_activity(user):
+    used = UserSession.objects.filter(user=user).aggregate(at=Max("last_used_at"))["at"]
+    return used or user.last_login
+```
+
+Return `None` for "I cannot tell", and `user.last_login` for "I looked, there is
+nothing later". Let an exception out; do not turn it into a date. Include
+everything else that shows use, such as API keys, a subscription or connected
+applications. In a split fleet the callable asks the auth service.
+
+What cannot be determined keeps the account:
+
+| Case | Outcome counted | Letters |
+|---|---|---|
+| No provider, `None`, an exception, not an aware datetime | `unmeasured` | no |
+| `last_login` is empty | `never_signed_in` | no |
+| `INACTIVITY_CLOSURE_VETO` refuses / raises or cannot be imported | `vetoed` / `veto_failed` | no |
+| `is_staff`, `is_superuser` or `staff_roles` | `staff` | no |
+| Legal hold / a closure is already open | `held` / `closing` | no |
+| No e-mail address, as with a guest | `no_address` | no |
+| The transport did not accept the letter | `send_failed` | again on the next run |
+
+The task returns these counts and logs them in one INFO line.
+
+`get_gdpr_beat_schedule()` contains the task when the setting is on. Called inside
+the settings module it cannot know that: pass `inactivity_closure=True` there.
+`gdpr.W027` says so when `CELERY_BEAT_SCHEDULE` lacks the task.
+
+`InactivityWarning` holds a user id and two times. Like the closure, it stays
+after the erasure, as the evidence that the person was warned.
 
 ### Stopping erasures
 

@@ -1,5 +1,130 @@
 # Changelog
 
+## [Unreleased]
+
+patch, with **a migration and a changed default**: accounts are no longer closed
+because nobody used them, unless the host asks for it.
+
+### Upgrade
+
+1. **The inactivity task no longer runs unless you enable it.** Every release so
+   far scheduled it in `get_gdpr_beat_schedule()`: once a day it closed active
+   accounts whose `last_login` was 365 days old. Now `gdpr-inactivity-checker` is
+   not in the schedule, and the task, started by its name, does nothing while
+   `STAPEL_GDPR["INACTIVITY_CLOSURE_ENABLED"]` is off, the default. A scheduler
+   that keeps its entries in the database goes on starting it; that is harmless.
+2. One migration, `0011_inactivity_warning`: a new table, no backfill. Run
+   `migrate` before any process starts on the new code. The previous release runs
+   with the table in place. Then restart beat **and** the workers: a worker on the
+   old code still closes accounts.
+3. **Look at the accounts the task has already closed.** It closed people it had
+   sent no warning, people who kept a session alive without signing in again,
+   staff and superusers.
+
+   ```sql
+   SELECT CASE status WHEN 'grace' THEN 'in grace'
+                      WHEN 'deleting' THEN 'erasure begun'
+                      WHEN 'deleted' THEN 'erased' END AS state,
+          user_id, initiated_at, grace_ends_at, deleted_at
+   FROM gdpr_accountclosurerequest
+   WHERE trigger = 'inactivity' AND status <> 'cancelled'
+   ORDER BY grace_ends_at;
+   ```
+
+   The same in `manage.py shell`:
+
+   ```python
+   from stapel_gdpr.models import AccountClosureRequest as Closure
+
+   closed = Closure.objects.filter(trigger=Closure.TRIGGER_INACTIVITY)
+   in_grace = closed.filter(status=Closure.STATUS_GRACE)
+   erased = closed.filter(status__in=[Closure.STATUS_DELETING, Closure.STATUS_DELETED])
+   ```
+
+   Closures that the host opened itself with this trigger or origin are listed too.
+4. **Those in grace are still erased when it ends**: this release does not cancel
+   them. To gain time, set `ACCOUNT_CLOSURE_PROCESSING_ENABLED` to `False` and
+   restart the workers and consumers; it stops every account erasure. To bring an
+   account back:
+
+   ```python
+   from stapel_gdpr.orchestrator import gdpr_orchestrator
+
+   gdpr_orchestrator.cancel_closure(user_id)
+   ```
+
+   It sets `is_active` again and emits `user.deletion_cancelled`. The sessions stay
+   revoked: the person signs in again. It works until the worker takes the closure,
+   also after the end of the grace period. Do it **after** the upgrade: the old
+   task closes the account again on its next run. The person cannot do
+   it alone where a deactivated account cannot sign in: the letters carried no link.
+5. An account whose erasure has begun or ended cannot be brought back.
+6. To have accounts closed by inactivity, set all three, and read "Inactivity
+   closure" in MODULE.md first:
+
+   ```python
+   STAPEL_GDPR = {
+       "INACTIVITY_CLOSURE_ENABLED": True,
+       "INACTIVITY_ACTIVITY_PROVIDER": "myapp.gdpr.last_activity",
+       "INACTIVITY_CLOSURE_VETO": "myapp.gdpr.keep_account",  # optional
+   }
+   CELERY_BEAT_SCHEDULE = {**get_gdpr_beat_schedule(inactivity_closure=True)}
+   ```
+
+   Without the provider nobody is warned or closed. The behaviour of the earlier
+   releases, a closure without a warning, is not available.
+
+### Changed
+
+- `get_gdpr_beat_schedule()` contains `gdpr-inactivity-checker` only when the
+  setting is on. A setting cannot be read while the settings module is executed;
+  for a call there `inactivity_closure=True` schedules the task.
+- `check_inactive_accounts` closes an account only when
+  - a final warning is on record that the notification transport accepted at least
+    14 days ago, with no activity since. A letter that was refused or raised is not
+    recorded and is sent again on the next run. An account that is past the
+    threshold on the first run, or whose day was missed, gets its letter and the
+    full 14 days;
+  - the host's `INACTIVITY_ACTIVITY_PROVIDER` says when the account was last used,
+    and that is 365 days ago. No provider, no answer, an exception or anything but
+    an aware datetime keeps the account and is counted as `unmeasured`;
+  - it is not staff: `is_staff`, `is_superuser` or a non-empty `staff_roles`;
+  - the host's `INACTIVITY_CLOSURE_VETO` does not refuse. An exception in it keeps
+    the account and is logged.
+- A cancelled closure counts as activity. The account used to be closed again on
+  the next run.
+- An account that never signed in (`last_login` empty) is still not closed; it is
+  now counted, as `never_signed_in`.
+- The letters are sent once each, on the first run that finds them due, instead of
+  on every run within 12 hours of the day. `days_remaining` is the real number of
+  days. Accounts under a legal hold, vetoed or without an e-mail address get none.
+- The task returns and logs the number of accounts per outcome.
+
+Closures opened by the user, by staff or by the host are not affected.
+
+### Added
+
+- `INACTIVITY_CLOSURE_ENABLED`, `INACTIVITY_ACTIVITY_PROVIDER`,
+  `INACTIVITY_CLOSURE_VETO`, and the model `InactivityWarning`.
+- `gdpr.W027`: closure by inactivity is enabled, with the threshold. `gdpr.W028`:
+  it is enabled without an activity provider. `gdpr.E029`: the switch is not a
+  boolean, or the provider or the veto cannot be used.
+
+### Known limits
+
+- "Accepted" is what `request_notification` reports: the request is on the bus.
+  Whether the letter was rendered, delivered or read is not known here.
+- Only an e-mail address is written to. An account without one, a guest for
+  example, is never warned and therefore never closed.
+- An account is as well measured as the provider: what it does not look at, such as
+  API keys or OAuth connections, does not count as activity.
+- The provider is asked just before the closure, not under the lock on the user
+  row. A session refreshed in that moment does not stop the closure; a sign-in does.
+- A recorded warning does not expire. When the task was off, or the account vetoed
+  or held, for months after the letter, the first run that may close it does so
+  without a new one.
+- The letters still carry no link to cancel, and a sign-in does not cancel.
+
 ## [0.10.2] — 2026-12-24
 
 patch, with **a migration, a new argument (`close_active_account`) and new refusals**:

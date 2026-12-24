@@ -76,6 +76,18 @@ Configure in Django settings::
         # off. Entity erasures are not covered. Anything but a boolean or
         # 1/true/yes/on/0/false/no/off counts as off and is gdpr.E019.
         "ACCOUNT_CLOSURE_PROCESSING_ENABLED": True,
+        # Close accounts nobody has used for 12 months, 14 days after a letter
+        # that is on record. False: the task is not scheduled and does nothing.
+        # Same words as above; anything else counts as off and is gdpr.E029.
+        "INACTIVITY_CLOSURE_ENABLED": False,
+        # Dotted path to ``last_activity(user) -> datetime | None``: when the
+        # account was last used, refreshed sessions included. None means "not
+        # known", and such an account is never closed. Without a provider
+        # that is every account (gdpr.W028).
+        "INACTIVITY_ACTIVITY_PROVIDER": "myapp.gdpr.last_activity",
+        # Dotted path to ``veto(user) -> bool | str``: a true answer (a reason
+        # is one) keeps the account. So does an exception.
+        "INACTIVITY_CLOSURE_VETO": "myapp.gdpr.keep_account",
         # How long an owner may stay silent after `probe_data_owners` before
         # gdpr.W006 reports it at boot. Silence is a finding, not a log line:
         # an owner that never answers is an owner whose erasures will time
@@ -218,6 +230,9 @@ gdpr_settings = AppSettings(
         "ERASURE_MAX_ATTEMPTS": 10,
         "ERASURE_RETRY_BATCH": 100,
         "ACCOUNT_CLOSURE_PROCESSING_ENABLED": True,
+        "INACTIVITY_CLOSURE_ENABLED": False,
+        "INACTIVITY_ACTIVITY_PROVIDER": "",
+        "INACTIVITY_CLOSURE_VETO": "",
         "OWNER_ALIVE_MAX_AGE_HOURS": 48,
         "ERASURE_AUTHORIZER": "",
         "SUBPROCESSORS": [],
@@ -242,6 +257,7 @@ gdpr_settings = AppSettings(
     env_raw=(
         "ACCOUNT_CLOSURE_PROCESSING_ENABLED",
         "ALLOW_CLOSURE_WITHOUT_ISSUER_ERASURE",
+        "INACTIVITY_CLOSURE_ENABLED",
     ),
 )
 

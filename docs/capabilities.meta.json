@@ -39,7 +39,7 @@
     },
     "get_gdpr_beat_schedule": {
       "kind": "factory",
-      "intent": "Spread `**get_gdpr_beat_schedule()` into CELERY_BEAT_SCHEDULE to wire all four scheduled GDPR workers (export-deadline sweep, grace-period deletion, inactivity checker, retention cleanup) at once. Hand-authoring these four crontab entries yourself is how one gets silently dropped — most importantly process_expired_grace_periods, without which grace-period deletions never execute even though the API says a closure is scheduled.",
+      "intent": "Spread `**get_gdpr_beat_schedule()` into CELERY_BEAT_SCHEDULE to wire the scheduled GDPR workers at once (the inactivity checker only when enabled). Hand-authored entries get silently dropped — most importantly process_expired_grace_periods, without which grace-period deletions never execute even though the API says a closure is scheduled.",
       "instead_of": [
         "hand-authored CELERY_BEAT_SCHEDULE crontab entries for GDPR sweeps"
       ]
@@ -54,7 +54,7 @@
     },
     "check_inactive_accounts": {
       "kind": "gate_function",
-      "intent": "Daily Celery task: sends 60-day and 14-day inactivity warning emails, then initiates closure at the 365-day inactivity mark. Wire it via get_gdpr_beat_schedule — this is the entire mechanism behind the module's inactivity-closure axis, there is no other trigger."
+      "intent": "Daily task, does nothing unless INACTIVITY_CLOSURE_ENABLED: warns inactive accounts 60 and 14 days ahead, then closes them."
     },
     "run_retention_cleanup": {
       "kind": "gate_function",

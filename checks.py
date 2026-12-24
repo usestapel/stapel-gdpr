@@ -79,6 +79,12 @@ for that sentence to appear.
   stands for: nobody waits for its copy of the user row.
 * ``gdpr.W026`` — a service that is not a declared data owner answered as an
   identity mirror. Database-backed.
+* ``gdpr.W027`` — ``INACTIVITY_CLOSURE_ENABLED`` is on: accounts without
+  activity are closed automatically.
+* ``gdpr.W028`` — it is on without an ``INACTIVITY_ACTIVITY_PROVIDER``. Nobody
+  can tell whether an account is in use, so none is warned or closed.
+* ``gdpr.E029`` — ``INACTIVITY_CLOSURE_ENABLED`` is not a boolean (it counts as
+  off), or it is on and a dotted path that belongs to it cannot be used.
 
 E009/E010/W011/W012 are the 2026-09-07 fleet incident, found only by an
 external audit: a host listing ``"profiles"``/``"cdn"`` (the app labels;
@@ -112,6 +118,7 @@ __all__ = [
     "check_closure_processing_enabled",
     "check_export_storage",
     "check_identity_mirrors",
+    "check_inactivity_closure",
     "check_issuer_location",
     "check_undeclared_mirror_answers",
     "check_requested_notification_types",
@@ -783,7 +790,7 @@ def check_export_storage(app_configs=None, **kwargs):
 
 CLOSURE_GUARD = "stapel_gdpr.guards.AccountClosureGuardMiddleware"
 
-#: Every notification type this library requests (dsar.py, orchestrator.py, tasks.py).
+#: Every notification type this library requests (dsar.py, inactivity.py, orchestrator.py).
 REQUESTED_NOTIFICATION_TYPES = (
     "gdpr.dsar.received",
     "gdpr.dsar.opened",
@@ -866,6 +873,82 @@ def check_closure_processing_enabled(app_configs=None, **kwargs):
             id="gdpr.W017",
         )
     ]
+
+
+INACTIVITY_TASK = "stapel_gdpr.tasks.check_inactive_accounts"
+
+
+def check_inactivity_closure(app_configs=None, **kwargs):
+    """``gdpr.W027`` / ``W028`` / ``E029`` — automatic closure by inactivity."""
+    from django.conf import settings
+    from django.utils.module_loading import import_string
+
+    from . import inactivity
+
+    switch = inactivity.closure_switch()
+    if switch is None:
+        return [
+            Error(
+                f'STAPEL_GDPR["{inactivity.SWITCH}"] is '
+                f"{gdpr_settings.INACTIVITY_CLOSURE_ENABLED!r}, which is not a "
+                "boolean. It is treated as off.",
+                hint="Use true or false (also 1/0, yes/no, on/off).",
+                id="gdpr.E029",
+            )
+        ]
+    if not switch:
+        return []
+
+    hint = f'Set STAPEL_GDPR["{inactivity.SWITCH}"] to False to stop it.'
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None)
+    if isinstance(schedule, dict) and not any(
+        isinstance(entry, dict) and entry.get("task") == INACTIVITY_TASK
+        for entry in schedule.values()
+    ):
+        hint += (
+            " CELERY_BEAT_SCHEDULE does not contain the task: inside the "
+            "settings module call get_gdpr_beat_schedule(inactivity_closure=True)."
+        )
+    problems = [
+        CheckWarning(
+            "Automatic closure by inactivity is ENABLED: an account without "
+            f"activity for {inactivity.THRESHOLD.days} days is closed, no earlier "
+            f"than {inactivity.FINAL_WARNING_LEAD.days} days after its final "
+            "warning letter, and erased after the grace period.",
+            hint=hint,
+            id="gdpr.W027",
+        )
+    ]
+    for key in (inactivity.ACTIVITY_PROVIDER, inactivity.VETO):
+        dotted = str(getattr(gdpr_settings, key) or "")
+        if not dotted:
+            continue
+        try:
+            usable = callable(import_string(dotted))
+        except Exception:  # noqa: BLE001 - the module may raise anything
+            usable = False
+        if not usable:
+            problems.append(
+                Error(
+                    f'STAPEL_GDPR["{key}"]={dotted!r} cannot be imported or is '
+                    "not callable. No account is closed by inactivity.",
+                    hint="Point it at a callable that takes the user.",
+                    id="gdpr.E029",
+                )
+            )
+    if not gdpr_settings.INACTIVITY_ACTIVITY_PROVIDER:
+        problems.append(
+            CheckWarning(
+                "Automatic closure by inactivity is enabled, but no activity "
+                "provider is registered: whether an account is in use is not "
+                "known, so none is warned or closed.",
+                hint=f'Set STAPEL_GDPR["{inactivity.ACTIVITY_PROVIDER}"] to a '
+                     "callable last_activity(user) -> datetime | None. last_login "
+                     "alone does not show the use of a refreshed session.",
+                id="gdpr.W028",
+            )
+        )
+    return problems
 
 
 _ISSUER_UNCONFIRMED = (
@@ -1078,6 +1161,7 @@ def register_checks() -> None:
     register(check_closure_guard_wired, "gdpr")
     register(check_requested_notification_types, "gdpr")
     register(check_closure_processing_enabled, "gdpr")
+    register(check_inactivity_closure, "gdpr")
     register(check_issuer_location, "gdpr")
     register(check_identity_mirrors, "gdpr")
     register(check_undeclared_mirror_answers, "gdpr", "database")

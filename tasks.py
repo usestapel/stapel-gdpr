@@ -429,70 +429,23 @@ def process_expired_grace_periods():
 # ---------------------------------------------------------------------------
 
 @background_task()
-def check_inactive_accounts():
+def check_inactive_accounts() -> dict:
+    """Warn and close accounts without activity for 12 months. Off by default.
+
+    Does nothing unless ``STAPEL_GDPR["INACTIVITY_CLOSURE_ENABLED"]`` is on.
+    Letters go 60 and 14 days before; an account is closed only 14 days after
+    its final letter is on record. See :mod:`stapel_gdpr.inactivity`.
+
+    Returns the number of accounts per outcome.
     """
-    Detect accounts inactive for 12 months.
-    Sends warning emails at 60 days and 14 days before; initiates closure at 12 months.
-    """
-    from datetime import timedelta
-    from django.contrib.auth import get_user_model
+    from . import inactivity
 
-    User = get_user_model()
-    now  = timezone.now()
-
-    cutoff_close = now - timedelta(days=365)
-
-    # Users to close now
-    inactive_to_close = User.objects.filter(
-        is_active=True,
-        last_login__lte=cutoff_close,
-    )
-    for user in inactive_to_close:
-        try:
-            from .orchestrator import gdpr_orchestrator
-            from .models import AccountClosureRequest
-            if not AccountClosureRequest.objects.filter(
-                user_id=user.pk,
-                status__in=[AccountClosureRequest.STATUS_GRACE, AccountClosureRequest.STATUS_DELETING],
-            ).exists():
-                gdpr_orchestrator.initiate_closure(user.pk, trigger=AccountClosureRequest.TRIGGER_INACTIVITY)
-                _send_inactivity_closed_email(user)
-        except Exception as e:
-            logger.error('inactivity closure failed [user=%s]: %s', user.pk, e)
-
-    # 60-day and 14-day warnings (approximate — check within a 1-day window)
-    for days_before, send_fn in [(60, _send_inactivity_warn_60), (14, _send_inactivity_warn_14)]:
-        cutoff = now - timedelta(days=365 - days_before)
-        window_start = cutoff - timedelta(hours=12)
-        window_end   = cutoff + timedelta(hours=12)
-        users = User.objects.filter(is_active=True, last_login__range=(window_start, window_end))
-        for user in users:
-            try:
-                send_fn(user, days_before)
-            except Exception as e:
-                logger.error('inactivity warning email failed [user=%s days=%s]: %s', user.pk, days_before, e)
-
-
-def _send_inactivity_warn_60(user, days: int):
-    from stapel_core.notifications import request_notification
-    request_notification(
-        email=user.email,
-        notification_type='gdpr.inactivity_warning',
-        variables={'days_remaining': days},
-    )
-
-
-def _send_inactivity_warn_14(user, days: int):
-    _send_inactivity_warn_60(user, days)
-
-
-def _send_inactivity_closed_email(user):
-    from stapel_core.notifications import request_notification
-    request_notification(
-        email=user.email,
-        notification_type='gdpr.inactivity_closed',
-        variables={},
-    )
+    if not inactivity.closure_enabled():
+        logger.info(
+            'GDPR inactivity check skipped: STAPEL_GDPR["%s"] is off', inactivity.SWITCH,
+        )
+        return {}
+    return inactivity.run()
 
 
 # ---------------------------------------------------------------------------
@@ -528,8 +481,28 @@ def run_retention_cleanup():
 # Beat schedule helper
 # ---------------------------------------------------------------------------
 
-def get_gdpr_beat_schedule() -> dict:
-    """Add to CELERY_BEAT_SCHEDULE in your Django settings (needs celery)."""
+def _settings_readable() -> bool:
+    """False without settings, or while their module is still being executed."""
+    import os
+    import sys
+
+    from django.conf import settings
+
+    name = os.environ.get('DJANGO_SETTINGS_MODULE', '')  # noqa: CFG001 - not a setting
+    if not name:
+        return settings.configured
+    module = sys.modules.get(name)
+    return getattr(getattr(module, '__spec__', None), '_initializing', False) is not True
+
+
+def get_gdpr_beat_schedule(*, inactivity_closure: bool | None = None) -> dict:
+    """Add to CELERY_BEAT_SCHEDULE in your Django settings (needs celery).
+
+    ``gdpr-inactivity-checker`` is included only when
+    ``STAPEL_GDPR["INACTIVITY_CLOSURE_ENABLED"]`` is on. Inside the settings
+    module that cannot be read yet: there pass ``inactivity_closure=True`` as
+    well. The argument only schedules the task, the setting enables it.
+    """
     try:
         from celery.schedules import crontab
     except ImportError as exc:
@@ -538,7 +511,7 @@ def get_gdpr_beat_schedule() -> dict:
             "celery installed. Without celery, run the stapel_gdpr.tasks sweeps "
             "from cron."
         ) from exc
-    return {
+    schedule = {
         'gdpr-export-deadline-sweep': {
             'task': 'stapel_gdpr.tasks.sweep_pending_exports',
             'schedule': crontab(minute=0),          # every hour
@@ -546,10 +519,6 @@ def get_gdpr_beat_schedule() -> dict:
         'gdpr-account-closure-worker': {
             'task': 'stapel_gdpr.tasks.process_expired_grace_periods',
             'schedule': crontab(minute=30),         # every hour at :30
-        },
-        'gdpr-inactivity-checker': {
-            'task': 'stapel_gdpr.tasks.check_inactive_accounts',
-            'schedule': crontab(hour=3, minute=0),  # daily at 03:00 UTC
         },
         'gdpr-retention-cleanup': {
             'task': 'stapel_gdpr.tasks.run_retention_cleanup',
@@ -576,3 +545,12 @@ def get_gdpr_beat_schedule() -> dict:
             'schedule': crontab(hour=6, minute=0),  # daily at 06:00 UTC
         },
     }
+    if inactivity_closure is None and _settings_readable():
+        from .conf import gdpr_settings, parse_switch
+        inactivity_closure = parse_switch(gdpr_settings.INACTIVITY_CLOSURE_ENABLED)
+    if inactivity_closure is True:
+        schedule['gdpr-inactivity-checker'] = {
+            'task': 'stapel_gdpr.tasks.check_inactive_accounts',
+            'schedule': crontab(hour=3, minute=0),  # daily at 03:00 UTC
+        }
+    return schedule
