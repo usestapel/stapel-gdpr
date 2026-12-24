@@ -1,4 +1,5 @@
-"""``InactivityWarning`` — when the letters before a closure by inactivity went out.
+"""``InactivityWarning`` — when the letters before a closure by inactivity went
+out, and the newest activity seen.
 
 Expand-only: one new table, no backfill. The previous release does not know it.
 """
@@ -20,6 +21,7 @@ class Migration(migrations.Migration):
                 ('user_id', models.UUIDField(unique=True)),
                 ('first_sent_at', models.DateTimeField(blank=True, null=True)),
                 ('final_sent_at', models.DateTimeField(blank=True, null=True)),
+                ('last_activity_at', models.DateTimeField(blank=True, null=True)),
             ],
         ),
     ]

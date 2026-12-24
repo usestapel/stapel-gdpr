@@ -648,12 +648,18 @@ runs daily over the active accounts and
    and a final one 14 days before it. When a day was missed the letter goes on the
    next run, with the real `days_remaining`;
 2. closes the account (30 days of grace, then the erasure) when it is past the 365
-   days **and** `InactivityWarning.final_sent_at` is at least 14 days old. That
-   time is written only after `request_notification` returned `True`;
+   days **and** `InactivityWarning.final_sent_at` is 14 to 44 days old. That time
+   is written only after `request_notification` returned `True`;
 3. sends `gdpr.inactivity_closed`.
 
 Activity is the newest of `last_login`, a cancelled closure and the answer of the
-provider. A letter counts only while there is no activity after it.
+provider, now or on an earlier run (`InactivityWarning.last_activity_at`).
+
+A letter belongs to one period of inactivity: a final one has to be sent at least
+351 days after the last activity, a first one 305. Newer activity voids both
+letters. So does a deactivation of the account that a run has seen. After 44 days
+a final letter no longer counts, whatever kept the account open. Then a new one is
+sent and the 14 days start over.
 
 **The provider is required.** `last_login` moves on a sign-in, not when a token is
 refreshed, so by itself it says nothing about a person who stays signed in, and
@@ -670,7 +676,13 @@ def last_activity(user):
 ```
 
 Return `None` for "I cannot tell", and `user.last_login` for "I looked, there is
-nothing later". Let an exception out; do not turn it into a date. Include
+nothing later". **It must not go back in time.** The one above does when session
+rows are deleted. The library keeps the newest answer it got, but it asks only from
+the 305th day after the last sign-in on, once a day: what was used and deleted in
+between is lost. If you prune sessions, store the time of the last use elsewhere.
+
+Provider and veto are called once more under the lock on the user row, right before
+the closure. Keep them fast. Let an exception out; do not turn it into a date. Include
 everything else that shows use, such as API keys, a subscription or connected
 applications. In a split fleet the callable asks the auth service.
 
@@ -678,7 +690,7 @@ What cannot be determined keeps the account:
 
 | Case | Outcome counted | Letters |
 |---|---|---|
-| No provider, `None`, an exception, not an aware datetime | `unmeasured` | no |
+| No provider, `None`, an exception, not an aware datetime, a time in the future | `unmeasured` | no |
 | `last_login` is empty | `never_signed_in` | no |
 | `INACTIVITY_CLOSURE_VETO` refuses / raises or cannot be imported | `vetoed` / `veto_failed` | no |
 | `is_staff`, `is_superuser` or `staff_roles` | `staff` | no |
@@ -692,7 +704,7 @@ The task returns these counts and logs them in one INFO line.
 the settings module it cannot know that: pass `inactivity_closure=True` there.
 `gdpr.W027` says so when `CELERY_BEAT_SCHEDULE` lacks the task.
 
-`InactivityWarning` holds a user id and two times. Like the closure, it stays
+`InactivityWarning` holds a user id and three times. Like the closure, it stays
 after the erasure, as the evidence that the person was warned.
 
 ### Stopping erasures

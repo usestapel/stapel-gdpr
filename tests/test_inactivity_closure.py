@@ -273,6 +273,81 @@ class TestWarnedFirst:
         run_for(clock, 1)
         assert is_closed(user)
 
+    def test_a_letter_of_an_earlier_period_counts_for_nothing(self, clock, enabled):
+        """The letter is recorded a moment after a sign-in that it did not see."""
+        user = make_user(352)
+        check_inactive_accounts()
+        type(user).objects.filter(pk=user.pk).update(
+            last_login=clock.now - timedelta(milliseconds=3),
+        )
+        clock.now += 366 * DAY
+        check_inactive_accounts()
+        assert not is_closed(user)
+        assert len(letters(user)) == 2
+        clock.now += 14 * DAY
+        check_inactive_accounts()
+        assert is_closed(user)
+
+    @pytest.mark.parametrize("field, idle, due", [
+        ("first_sent_at", 340, 305), ("final_sent_at", 360, 351),
+    ])
+    @pytest.mark.parametrize("early", [True, False])
+    def test_a_letter_counts_from_the_day_it_is_due(
+        self, clock, enabled, field, idle, due, early,
+    ):
+        from stapel_gdpr.models import InactivityWarning
+
+        user = make_user(idle)
+        InactivityWarning.objects.create(user_id=user.pk, **{
+            field: user.last_login + due * DAY - early * timedelta(seconds=1),
+        })
+        check_inactive_accounts()
+        assert len(letters(user)) == early
+
+    @pytest.mark.parametrize("ahead", [40, 700])
+    def test_a_letter_recorded_under_a_fast_clock(self, clock, enabled, ahead):
+        user = make_user(400)
+        clock.now += ahead * DAY
+        check_inactive_accounts()
+        clock.now -= ahead * DAY
+        check_inactive_accounts()
+        assert len(letters(user)) == 2
+        run_for(clock, 13)
+        assert not is_closed(user)
+        run_for(clock, 1)
+        assert is_closed(user)
+
+    @pytest.mark.parametrize("age, closes", [(44, True), (45, False), (300, False)])
+    def test_a_final_letter_expires(self, clock, enabled, age, closes):
+        user = make_user(800)
+        check_inactive_accounts()
+        clock.now += age * DAY
+        check_inactive_accounts()
+        assert is_closed(user) is closes
+        assert len(letters(user)) == (1 if closes else 2)
+
+    @pytest.mark.parametrize("off", [2, 300])
+    def test_a_deactivated_account_starts_over(self, clock, enabled, off):
+        user = make_user(800)
+        run_for(clock, 13)
+        accounts = type(user).objects.filter(pk=user.pk)
+        accounts.update(is_active=False)
+        run_for(clock, off)
+        accounts.update(is_active=True)
+        check_inactive_accounts()
+        assert not is_closed(user)
+        assert len(letters(user)) == 2
+        run_for(clock, 14)
+        assert is_closed(user)
+
+    def test_the_record_stays_after_the_closure(self, clock, enabled):
+        from stapel_gdpr.models import InactivityWarning
+
+        user = make_user(800)
+        run_for(clock, 20)
+        assert is_closed(user)
+        assert InactivityWarning.objects.get(user_id=user.pk).final_sent_at == START
+
     def test_repeated_runs_repeat_nothing(self, clock, enabled):
         user = make_user(400)
         for _ in range(3):
@@ -303,6 +378,36 @@ class TestActivity:
         run_for(clock, 30)
         assert not is_closed(user)
 
+    @pytest.mark.parametrize("warned", [True, False])
+    def test_a_provider_that_forgets_does_not_undo_what_it_said(self, clock, enabled, warned):
+        """The session rows are pruned; the provider falls back to last_login."""
+        user = make_user(352)
+        if warned:
+            check_inactive_accounts()
+        clock.now += 100 * DAY
+        measured[str(user.pk)] = clock.now
+        assert check_inactive_accounts()["active"] == 1
+        measured.clear()
+        before = len(letters(user))
+        run_for(clock, 304)
+        assert len(letters(user)) == before
+        run_for(clock, 60)
+        assert not is_closed(user)
+        assert len(letters(user)) == before + 2
+        run_for(clock, 1)
+        assert is_closed(user)
+
+    def test_what_it_says_under_a_legal_hold_is_kept_too(self, clock, enabled):
+        user = make_user(800)
+        hold = LegalHold.objects.create(user_id=user.pk, reason="litigation")
+        measured[str(user.pk)] = clock.now
+        check_inactive_accounts()
+        measured.clear()
+        hold.delete()
+        run_for(clock, 100)
+        assert not is_closed(user)
+        assert not letters(user)
+
     @pytest.mark.parametrize("provider", ["", "tests.nowhere.missing", "tests.support.revoked_users"])
     def test_without_a_usable_provider_nobody_is_closed(self, clock, enabled, provider):
         enabled.STAPEL_GDPR = gdpr_conf(
@@ -316,6 +421,7 @@ class TestActivity:
 
     @pytest.mark.parametrize("answer", [
         None, RuntimeError("down"), "2020-01-01", datetime(2020, 1, 1), 0, False,
+        START + 5000 * DAY,
     ], ids=repr)
     def test_an_answer_that_measures_nothing_keeps_the_account(self, clock, enabled, answer):
         user = make_user(800)
@@ -323,6 +429,30 @@ class TestActivity:
         measured[str(user.pk)] = answer
         clock.now += 14 * DAY
         assert check_inactive_accounts()["unmeasured"] == 1
+        assert not is_closed(user)
+
+    @pytest.mark.parametrize("late, outcome", [
+        ("refresh", "active"), ("veto", "vetoed"), ("provider", "unmeasured"),
+    ])
+    def test_the_host_is_asked_again_under_the_lock(
+        self, clock, enabled, monkeypatch, late, outcome,
+    ):
+        from stapel_gdpr import inactivity
+
+        user = make_user(400)
+        check_inactive_accounts()
+        clock.now += 14 * DAY
+        close = inactivity._close
+
+        def changed_first(user_id, *args):
+            if late == "veto":
+                kept[str(user_id)] = True
+            else:
+                measured[str(user_id)] = clock.now if late == "refresh" else None
+            return close(user_id, *args)
+
+        monkeypatch.setattr(inactivity, "_close", changed_first)
+        assert check_inactive_accounts()[outcome] == 1
         assert not is_closed(user)
 
     def test_an_account_that_never_signed_in_is_counted_and_kept(self, clock, enabled):
@@ -434,67 +564,98 @@ class TestNeverClosed:
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("mode", ["truthful", "backward", "pruned"])
 def test_random_courses_never_close_without_a_warning_or_over_activity(
-    clock, enabled, monkeypatch,
+    clock, enabled, monkeypatch, mode,
 ):
-    """600 random courses of runs, failed letters, sign-ins, refreshes, vetoes.
+    """600 random courses per mode: runs, failed letters, sign-ins, refreshes,
+    vetoes, provider failures, sign-ins during the sending, deactivations, a
+    clock that is set back (``backward``) and lost session rows (``pruned``).
 
-    The oracle keeps its own notes and does not read the library's record.
+    The oracle keeps its own notes: sign-ins, what the provider answered to a
+    run, and letters, in the order they happened. Activity that no run was told
+    of, and that is gone afterwards, cannot be known. Of the sign-ins the last
+    one counts: a time that a wrong clock stamped is overwritten by it.
     """
-    rng = random.Random(20261224)
-    accepted: list = []
-    transport = {"up": True}
+    rng = random.Random(f"20261224-{mode}")
+    order = iter(range(10**9))
+    letters_sent, seen = [], []
+    state = {}
+
+    def note(at):
+        seen.append((next(order), at))
+
+    def answer(asked):
+        """The provider: raises, does not know, or says what it has."""
+        if state["failing"]:
+            if rng.random() < 0.5:
+                raise RuntimeError("down")
+            return None
+        used = max(filter(None, (state["session"], asked.last_login)))
+        if used <= clock.now + DAY and all(at != used for _, at in seen):
+            note(used)
+        return used
+
+    def sign_in():
+        seen[:] = [(position, None if at == user.last_login else at) for position, at in seen]
+        user.last_login = clock.now
+        type(user).objects.filter(pk=user.pk).update(last_login=clock.now)
+        note(clock.now)
 
     def send(**kwargs):
         if kwargs["notification_type"] != "gdpr.inactivity_warning":
             return True
-        if not transport["up"]:
-            if rng.random() < 0.5:
-                raise RuntimeError("down")
+        if rng.random() < 0.05:
+            sign_in()
+        if state["refusing"]:
             return False
-        accepted.append((clock.now, kwargs["variables"]["days_remaining"]))
+        letters_sent.append((next(order), clock.now, kwargs["variables"]["days_remaining"]))
         return True
 
     monkeypatch.setattr("stapel_core.notifications.request_notification", send)
+    monkeypatch.setattr("tests.test_inactivity_closure.last_activity", answer)
     closed = spared = 0
     for _ in range(600):
         clock.now = START
-        accepted.clear()
-        user = make_user(rng.choice([200, 300, 345, 360, 500, 2000]) + rng.random())
-        key, active_at = str(user.pk), user.last_login
+        letters_sent.clear()
+        seen.clear()
+        user = make_user(rng.choice([200, 300, 345, 352, 360, 500, 2000]) + rng.random())
+        accounts = type(user).objects.filter(pk=user.pk)
+        note(user.last_login)
+        state.update(session=None)
         for _ in range(rng.randint(5, 40)):
-            clock.now += rng.choice([0.01, 1, 1, 1, 3, 13.5, 14, 30, 120]) * DAY
+            step = rng.choice([0.01, 1, 1, 1, 3, 13.5, 14, 30, 120, 352])
+            if mode == "backward" and rng.random() < 0.1:
+                step = -rng.choice([0.05, 1, 20, 100])
+            clock.now += step * DAY
             action = rng.random()
             if action < 0.05:
-                active_at = clock.now
-                type(user).objects.filter(pk=user.pk).update(last_login=clock.now)
-            elif action < 0.09:
-                active_at = clock.now
-                measured[key] = clock.now
-            transport["up"] = rng.random() < 0.7
-            unknown = rng.random() < 0.15
-            vetoed = rng.random() < 0.15
-            known = measured.get(key)
-            if unknown:
-                measured[key] = rng.choice([None, RuntimeError("down")])
-            kept[key] = rng.choice([True, RuntimeError("down")]) if vetoed else False
-            before = len(accepted)
+                sign_in()
+            elif action < 0.12:
+                state["session"] = max(clock.now, state["session"] or clock.now)
+            elif action < 0.15:
+                accounts.update(is_active=False)
+            elif action < 0.3:
+                accounts.update(is_active=True)
+            elif action < 0.36 and mode == "pruned":
+                state["session"] = None
+            state["failing"] = rng.random() < 0.12
+            state["refusing"] = rng.random() < 0.3
+            vetoed = rng.random() < 0.12
+            kept[str(user.pk)] = rng.choice([True, RuntimeError("down")]) if vetoed else False
+            before = len(letters_sent)
             check_inactive_accounts()
             if rng.random() < 0.2:
                 check_inactive_accounts()
-            assert len(accepted) - before <= 1
-            measured.pop(key, None)
-            if known is not None:
-                measured[key] = known
-            if is_closed(user):
+            assert len(letters_sent) - before <= 1 + (len(seen) > 1)
+            if AccountClosureRequest.objects.filter(user_id=user.pk).exists():
                 closed += 1
-                assert not unknown and not vetoed
-                assert active_at <= clock.now - 365 * DAY
-                # A letter that announced 14 days or more, sent 14 days ago or
-                # earlier, with no activity since.
+                assert not state["failing"] and not vetoed
+                assert max(at for _, at in seen if at) <= clock.now - 365 * DAY
+                last_seen = max(position for position, _ in seen)
                 assert any(
-                    active_at < at <= clock.now - 14 * DAY and days >= 14
-                    for at, days in accepted
+                    position > last_seen and at <= clock.now - 14 * DAY and days >= 14
+                    for position, at, days in letters_sent
                 )
                 assert AccountClosureRequest.objects.filter(user_id=user.pk).count() == 1
                 break

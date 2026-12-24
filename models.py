@@ -284,13 +284,15 @@ class InactivityWarning(models.Model):
     """The letters that precede a closure by inactivity, one row per account.
 
     A time is written only after the notification transport accepted the letter.
-    It counts while the account shows no activity after it.
+    It counts for the period of inactivity it was sent in, and no other.
     """
 
     user_id       = models.UUIDField(unique=True)
     first_sent_at = models.DateTimeField(null=True, blank=True)
     # The account may be closed no earlier than 14 days after this.
     final_sent_at = models.DateTimeField(null=True, blank=True)
+    # The newest activity a run has seen. Never moves back.
+    last_activity_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         app_label = 'gdpr'

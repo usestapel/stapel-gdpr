@@ -13,11 +13,23 @@ because nobody used them, unless the host asks for it.
    not in the schedule, and the task, started by its name, does nothing while
    `STAPEL_GDPR["INACTIVITY_CLOSURE_ENABLED"]` is off, the default. A scheduler
    that keeps its entries in the database goes on starting it; that is harmless.
-2. One migration, `0011_inactivity_warning`: a new table, no backfill. Run
+2. **First gain time for the accounts already in grace.** This release does not
+   cancel their closures, and the closure worker runs every hour: an account whose
+   grace has ended can be erased before you reach step 4. Before you migrate or
+   restart anything, set `ACCOUNT_CLOSURE_PROCESSING_ENABLED` to `False` (a setting
+   or an environment variable) and restart the workers and the consumers on the
+   release you run (0.10.0 or later has the switch; on an earlier one disable the
+   beat entry `gdpr-account-closure-worker`). It stops the start, the retry and the
+   completion of **every** account erasure, those that people asked for included.
+   It does not stop a run in progress, new closures, cancellations, or the erasure of
+   other subjects. The daily inactivity task of the old release goes on closing
+   accounts until step 3. Set it back to `True` when step 5 is done: statutory
+   deadlines keep running.
+3. One migration, `0011_inactivity_warning`: a new table, no backfill. Run
    `migrate` before any process starts on the new code. The previous release runs
    with the table in place. Then restart beat **and** the workers: a worker on the
    old code still closes accounts.
-3. **Look at the accounts the task has already closed.** It closed people it had
+4. **Look at the accounts the task has already closed.** It closed people it had
    sent no warning, people who kept a session alive without signing in again,
    staff and superusers.
 
@@ -42,10 +54,7 @@ because nobody used them, unless the host asks for it.
    ```
 
    Closures that the host opened itself with this trigger or origin are listed too.
-4. **Those in grace are still erased when it ends**: this release does not cancel
-   them. To gain time, set `ACCOUNT_CLOSURE_PROCESSING_ENABLED` to `False` and
-   restart the workers and consumers; it stops every account erasure. To bring an
-   account back:
+5. **Those in grace are still erased when it ends.** To bring an account back:
 
    ```python
    from stapel_gdpr.orchestrator import gdpr_orchestrator
@@ -58,8 +67,8 @@ because nobody used them, unless the host asks for it.
    also after the end of the grace period. Do it **after** the upgrade: the old
    task closes the account again on its next run. The person cannot do
    it alone where a deactivated account cannot sign in: the letters carried no link.
-5. An account whose erasure has begun or ended cannot be brought back.
-6. To have accounts closed by inactivity, set all three, and read "Inactivity
+6. An account whose erasure has begun or ended cannot be brought back.
+7. To have accounts closed by inactivity, set these, and read "Inactivity
    closure" in MODULE.md first:
 
    ```python
@@ -80,17 +89,23 @@ because nobody used them, unless the host asks for it.
   setting is on. A setting cannot be read while the settings module is executed;
   for a call there `inactivity_closure=True` schedules the task.
 - `check_inactive_accounts` closes an account only when
-  - a final warning is on record that the notification transport accepted at least
-    14 days ago, with no activity since. A letter that was refused or raised is not
+  - a final warning is on record that the notification transport accepted 14 to 44
+    days ago, in this same period of inactivity: at least 351 days after the last
+    activity. An older one, one that activity followed, and one sent before the
+    account was deactivated and activated again count for nothing: a new letter goes
+    out and the 14 days start over. A letter that was refused or raised is not
     recorded and is sent again on the next run. An account that is past the
     threshold on the first run, or whose day was missed, gets its letter and the
     full 14 days;
   - the host's `INACTIVITY_ACTIVITY_PROVIDER` says when the account was last used,
     and that is 365 days ago. No provider, no answer, an exception or anything but
-    an aware datetime keeps the account and is counted as `unmeasured`;
+    an aware datetime that is not in the future keeps the account and is counted as
+    `unmeasured`. The newest answer is kept (`InactivityWarning.last_activity_at`),
+    and an older one does not replace it;
   - it is not staff: `is_staff`, `is_superuser` or a non-empty `staff_roles`;
   - the host's `INACTIVITY_CLOSURE_VETO` does not refuse. An exception in it keeps
-    the account and is logged.
+    the account and is logged. Provider and veto are asked again under the lock on
+    the user row, right before the closure.
 - A cancelled closure counts as activity. The account used to be closed again on
   the next run.
 - An account that never signed in (`last_login` empty) is still not closed; it is
@@ -118,11 +133,14 @@ Closures opened by the user, by staff or by the host are not affected.
   example, is never warned and therefore never closed.
 - An account is as well measured as the provider: what it does not look at, such as
   API keys or OAuth connections, does not count as activity.
-- The provider is asked just before the closure, not under the lock on the user
-  row. A session refreshed in that moment does not stop the closure; a sign-in does.
-- A recorded warning does not expire. When the task was off, or the account vetoed
-  or held, for months after the letter, the first run that may close it does so
-  without a new one.
+- A provider must not go back in time. One that reads session rows does when they
+  are deleted. What it answered to a run is kept, but activity that no run was told
+  of is lost with its rows: used and deleted between two runs, while the provider
+  failed or the account was deactivated, or before `last_login` was 305 days old
+  (accounts are looked at only from then on). The same goes for a time that is
+  overwritten with an earlier one after a clock was set back.
+- A deactivation that begins and ends between two runs is not noticed. The letter
+  then still counts, for at most 44 days.
 - The letters still carry no link to cancel, and a sign-in does not cancel.
 
 ## [0.10.2] — 2026-12-24

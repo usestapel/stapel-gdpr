@@ -83,7 +83,7 @@ Configure in Django settings::
         # Dotted path to ``last_activity(user) -> datetime | None``: when the
         # account was last used, refreshed sessions included. None means "not
         # known", and such an account is never closed. Without a provider
-        # that is every account (gdpr.W028).
+        # that is every account (gdpr.W028). It must not go back in time.
         "INACTIVITY_ACTIVITY_PROVIDER": "myapp.gdpr.last_activity",
         # Dotted path to ``veto(user) -> bool | str``: a true answer (a reason
         # is one) keeps the account. So does an exception.
