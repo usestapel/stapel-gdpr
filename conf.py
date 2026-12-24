@@ -55,7 +55,8 @@ Configure in Django settings::
         # under. Each needs the data owner "identity_mirror:<service>"
         # (gdpr.E025). This service cannot read their settings: a service
         # missing here is found only if it answers. Also says which services
-        # share a bare "identity_mirror" owner (gdpr.W024).
+        # share a bare "identity_mirror" owner (gdpr.W024). Change
+        # DATA_OWNERS_VERSION with it.
         "IDENTITY_MIRRORS": ["profiles", "chat"],
         # Grace given to an owner before its erasure part is marked timed
         # out (a timed-out part blocks DELETED just like a failed one).

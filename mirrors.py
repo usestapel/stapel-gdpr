@@ -16,9 +16,14 @@ and the receipt closes nothing.
 falls back to in *every* service without ``STAPEL_SERVICE_NAME`` and
 ``SERVICE_NAME``. A service really called that is listed in
 ``IDENTITY_MIRRORS``, which makes the name its own.
+
+**Services nobody declared.** One that is known to keep copies and has no
+declared owner puts a :class:`~stapel_gdpr.models.MirrorHold` on every account
+erasure; :func:`refresh_holds` has the rules.
 """
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 
 from stapel_core.gdpr.identity import OWNER_PREFIX
@@ -26,15 +31,20 @@ from stapel_core.gdpr.identity import OWNER_PREFIX
 from .conf import gdpr_settings
 from .owners import SUBJECT_ACCOUNT, DataOwner, RegistryReport
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
+    "alive_names",
     "awaited_services",
     "covered_services",
     "declared_services",
+    "hold",
     "is_mirror",
     "is_shared",
     "mirror_owners",
     "owner_label",
     "problems",
+    "refresh_holds",
     "sender_of",
     "service_in",
     "undeclared_mirrors",
@@ -132,22 +142,103 @@ def alive_since():
     )
 
 
-def undeclared_mirrors(registry: RegistryReport) -> set[str]:
-    """Services known to mirror identities that no declared owner waits for.
+def alive_names(registry: RegistryReport, *, opened_at=None, using=None) -> set[str]:
+    """Mirror owner names that answered the probe recently.
 
-    Known from the host (``IDENTITY_MIRRORS``), from the mirror registered in
-    this process, and from recent ``gdpr.owner.alive`` answers. A service that
-    is in none of them cannot be known here.
+    For a request opened at *opened_at*, also those that answered since, under
+    the present inventory: no answer ages out while the request waits.
+
+    An answer under a shared name does not say who sent it. Once every service
+    in ``IDENTITY_MIRRORS`` is declared, one stored under another
+    ``DATA_OWNERS_VERSION`` is taken for a service that has its own name now. A
+    service that still has none answers the next probe under the present one.
     """
-    from stapel_core.gdpr import registered_gdpr_owners
+    from django.db.models import Q
 
     from .models import DataOwnerHealth
 
-    names = {*registered_gdpr_owners(), *DataOwnerHealth.objects.filter(
-        owner__startswith=OWNER_PREFIX, last_alive_at__gte=alive_since(),
-    ).values_list("owner", flat=True)}
-    known = {service_in(name) for name in names if is_mirror(name)}
-    return (known | set(declared_services())) - covered_services(registry)
+    recent = Q(last_alive_at__gte=alive_since())
+    if opened_at is not None:
+        recent |= Q(last_alive_at__gte=opened_at, registry_version=registry.version)
+    listed = set(declared_services())
+    all_named = bool(listed) and listed <= covered_services(registry)
+    return {
+        owner for owner, version in DataOwnerHealth.objects.using(using).filter(
+            recent, owner__startswith=OWNER_PREFIX,
+        ).values_list("owner", "registry_version")
+        if is_mirror(owner) and not (
+            all_named and is_shared(owner) and version != registry.version
+        )
+    }
+
+
+def undeclared_mirrors(registry: RegistryReport, *, opened_at=None) -> dict[str, str]:
+    """Services known to mirror identities that no declared owner waits for,
+    each with how it is known (a ``MirrorHold`` reason).
+
+    Known from the host (``IDENTITY_MIRRORS``), from the mirror registered in
+    this process, and from ``gdpr.owner.alive`` answers. A service that is in
+    none of them cannot be known here.
+    """
+    from stapel_core.gdpr import registered_gdpr_owners
+
+    from .models import MirrorHold
+
+    known = {service_in(o): MirrorHold.REASON_ALIVE
+             for o in alive_names(registry, opened_at=opened_at)}
+    known |= {service_in(o): MirrorHold.REASON_REGISTERED
+              for o in registered_gdpr_owners() if is_mirror(o)}
+    known |= dict.fromkeys(declared_services(), MirrorHold.REASON_LISTED)
+    covered = covered_services(registry)
+    return {service: reason for service, reason in known.items() if service not in covered}
+
+
+def _unproven(request, registry: RegistryReport) -> dict[str, str]:
+    """Undeclared services whose copy this request has no receipt for."""
+    known = undeclared_mirrors(registry, opened_at=request.requested_at)
+    if known:
+        confirmed = confirmed_services(request)
+        known = {s: reason for s, reason in known.items() if s not in confirmed}
+    return known
+
+
+def hold(request, registry: RegistryReport, services: dict[str, str]) -> None:
+    """Keep *request* from being reported complete because of *services*."""
+    from .models import MirrorHold
+
+    MirrorHold.objects.bulk_create([
+        MirrorHold(
+            request=request, service=service[:128], reason=reason,
+            registry_version=registry.version,
+        )
+        for service, reason in services.items()
+    ], ignore_conflicts=True)
+
+
+def refresh_holds(request, registry: RegistryReport) -> None:
+    """Release the holds that are over and take the ones that are due.
+
+    The caller holds the request's row lock. A hold ends in two ways: the
+    service is a declared owner and its receipt is here, or
+    ``DATA_OWNERS_VERSION`` is another than the one the hold was taken under.
+    In the second case the request is judged by the present inventory, which may
+    hold it again. Nothing else ends one, in particular neither time nor asking
+    again.
+    """
+    held = list(request.mirror_holds.all())
+    if held:
+        proven = covered_services(registry) & confirmed_services(request)
+        over = [h for h in held
+                if h.service in proven or h.registry_version != registry.version]
+        for ended in over:
+            logger.info(
+                "GDPR erasure hold released [correlation=%s owner=%s reason=%s version=%s -> %s]",
+                request.correlation_id, owner_label(ended.service), ended.reason,
+                ended.registry_version or "-", registry.version or "-",
+            )
+        if over:
+            request.mirror_holds.filter(pk__in=[h.pk for h in over]).delete()
+    hold(request, registry, _unproven(request, registry))
 
 
 def confirmed_services(request) -> set[str]:
@@ -166,16 +257,14 @@ def confirmed_services(request) -> set[str]:
 def undeclared_for(request, registry: RegistryReport) -> list[str]:
     """Owner names missing from the inventory, as this request sees them.
 
-    For a completed request only what answered it counts: a service added to
-    the fleet later says nothing about an erasure that is over.
+    For a completed request only its holds count: a service added to the fleet
+    later says nothing about an erasure that is over.
     """
     if request.subject_type != SUBJECT_ACCOUNT:
         return []
-    services = set(
-        request.mirror_receipts.filter(undeclared=True).values_list("service", flat=True),
-    )
+    services = set(request.mirror_holds.values_list("service", flat=True))
     if request.state != request.STATE_DELETED:
-        services |= undeclared_mirrors(registry)
+        services |= set(_unproven(request, registry))
     return sorted(owner_label(s) for s in services)
 
 
@@ -209,7 +298,8 @@ def blockers(request, registry: RegistryReport) -> list[str]:
     if undeclared:
         found.append(
             "services keep identity copies but are not declared in "
-            f'STAPEL_GDPR["DATA_OWNERS"]: {", ".join(undeclared)}'
+            'STAPEL_GDPR["DATA_OWNERS"] (after correcting it, change '
+            f'DATA_OWNERS_VERSION): {", ".join(undeclared)}'
         )
     return found
 

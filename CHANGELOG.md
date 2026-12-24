@@ -3,11 +3,17 @@
 ## [Unreleased]
 
 patch: an account erasure is complete only when every service that keeps a copy
-of the user row has confirmed. **Read "Upgrade" if `DATA_OWNERS` lists
-`identity_mirror` or `identity_mirror:users`, or omits a service that mirrors
-users: account erasures there stop completing until the inventory is
-corrected.** One additive, reversible migration (`0009_mirror_receipts`: one new
-table, no backfill).
+of the user row has confirmed. For a patch it carries a lot:
+
+- **a migration**, `0009_mirror_receipts`: two new tables, two new columns and a
+  wider one on `DataOwnerHealth`; no backfill, reversible;
+- **a new setting**, `IDENTITY_MIRRORS`;
+- **a behaviour change: a host that lists `identity_mirror` or
+  `identity_mirror:users` in `DATA_OWNERS` and has no `IDENTITY_MIRRORS`
+  completes no account erasure until it corrects its inventory.** Neither does
+  one that omits a service known to mirror users.
+
+Read "Upgrade" first.
 
 ### Fixed — an erasure could be reported complete while a copy of the user row remained
 
@@ -23,11 +29,15 @@ its e-mail and phone. stapel-core registers it as the data owner
 - **A mirroring service that is not a declared owner.** Nothing waited for it and
   the erasure was reported complete. A service that is known to mirror (listed in
   `IDENTITY_MIRRORS`, registered in this process, answering the owner probe, or
-  sending a receipt) and is not declared now holds the erasure open. A receipt
-  from such a service after completion makes the `outcome` `incomplete`.
-- A mirror declared while an erasure is open is now waited for by that erasure.
+  sending a receipt) and is not declared now holds the erasure open. The hold is
+  stored on the request (`MirrorHold`). A receipt from such a service after
+  completion makes the `outcome` `incomplete`.
+- A mirror declared while an erasure is open gets a part in it and is asked.
 - An account erasure without a closure, held back by the inventory after its last
-  receipt, is certified by the hourly deadline sweep once the inventory is right.
+  receipt, is certified by the hourly deadline sweep once the inventory is right,
+  also when it has timed out.
+- A mirror's alive answer was refused by the database when its owner name was
+  longer than 50 characters.
 
 Nothing changes for a deployment that declares every mirror under its own name.
 
@@ -38,17 +48,32 @@ Nothing changes for a deployment that declares every mirror under its own name.
   `gdpr.E025` (a service in `IDENTITY_MIRRORS` without a data owner) and
   `gdpr.W026` (an undeclared service answers as a mirror; database check).
 - `manage.py gdpr_audit_mirror_receipts`: read-only list of completed account
-  erasures without a receipt from every known mirror. Exit code 3 when it lists
-  any.
+  erasures without a receipt from every known mirror.
 - `mirror_problems` in the erasure status responses and the admin: which services
-  are missing. Model `MirrorReceipt`.
+  are missing. Models `MirrorReceipt` and `MirrorHold`.
 - `mark_section_erased(sender=...)` and `record_owner_alive(sender=...)`.
+
+### What releases a hold
+
+1. The service is a declared owner and its receipt for this request is here; or
+2. `DATA_OWNERS_VERSION` differs from the version the hold was taken under. The
+   request is then judged by the present inventory: a newly declared mirror gets
+   a part and is asked, a service still known and not declared holds it again,
+   and with every declared and listed mirror confirmed it completes; or
+3. the existing waiver `ALLOW_ERASURE_WITHOUT_RECEIPTS`, which completes it as
+   `incomplete`.
+
+A re-drive, a timeout or the passing of time alone never does. A hold for a
+service that did not say its name ends only by 2 or 3. The request is judged when
+a receipt arrives, when the worker retries the closure, on a re-drive, and, when
+it has no closure and no open part, by the hourly sweep.
 
 ### Upgrade
 
-Not rehearsed on a live deployment.
+Rehearsed in scratch on three inventory shapes (own names, a shared name, an
+undeclared mirror), not on a live deployment.
 
-1. **Before upgrading, find the services that mirror users**: every service with
+1. **Find the services that mirror users**: every service with
    `JWT_CREATE_USERS_FROM_TOKEN` on. Each needs stapel-core 0.81.0 or newer and
    its own `STAPEL_SERVICE_NAME` (or `SERVICE_NAME`). What answered the probe so
    far, from the gdpr database:
@@ -58,69 +83,98 @@ Not rehearsed on a live deployment.
     WHERE owner LIKE 'identity\_mirror%' ORDER BY last_alive_at DESC NULLS LAST;
    ```
 
-   A name there with a recent `last_alive_at` that `DATA_OWNERS` does not list
-   will hold every account erasure after the upgrade.
+   A name there with a `last_alive_at` of the last 48 hours that `DATA_OWNERS`
+   does not list will hold every account erasure after the upgrade.
 2. **Prepare the inventory**: one owner `identity_mirror:<service>` per service
-   instead of a shared name, all of them in `IDENTITY_MIRRORS`, a new
-   `DATA_OWNERS_VERSION`. It can go out with this release or after it. If the
-   services cannot be renamed yet, keep the shared name and list them in
+   instead of a shared name, all of them in `IDENTITY_MIRRORS`, and a new
+   `DATA_OWNERS_VERSION`. An owner name has at most 50 characters. If the
+   services cannot be named yet, keep the shared name and list them in
    `IDENTITY_MIRRORS`; then each must at least set `SERVICE_NAME`. A mirror in
    `DATA_OWNERS_OPT_OUT` has to be declared too: the opt-out no longer lets an
    erasure complete without it.
 3. **Set `ACCOUNT_CLOSURE_PROCESSING_ENABLED=false`** on the 0.10.0 processes and
    restart them, if account erasures are open (`gdpr_stuck_erasures --pending`). A
    0.10.0 process still closes a shared part on the first receipt.
-4. **Run `migrate` before any process of this release starts**: this release reads
-   the new table on every account erasure; 0.10.0 works with it present.
-   `gdpr.W024` does not stop `check` or `migrate`. `gdpr.E025` does, and can only
-   follow from `IDENTITY_MIRRORS`: declare the owners it names.
-5. **Deploy, gdpr consumers included.** When no 0.10.0 process is left, remove the
-   switch. After the next daily owner probe run `manage.py check --database
-   default`: `gdpr.W026` names mirrors that are still not declared.
+4. **Run `migrate` in a quiet moment, before any process of this release
+   starts.** It rewrites nothing, but it locks `gdpr_erasurerequest` for its
+   foreign keys: it waits behind every open transaction that uses the table, and
+   the writes that come after it wait with it. This release reads the new tables
+   on every account erasure; 0.10.0 works with them present. `gdpr.W024` does not
+   stop `check` or `migrate`. `gdpr.E025` does, and can only follow from
+   `IDENTITY_MIRRORS`: declare the owners it names.
+5. **Deploy, gdpr consumers included**, with the new inventory in every gdpr
+   process at the same time: two versions side by side judge the same request by
+   turns.
+6. **When no 0.10.0 process is left**, remove the switch.
+7. **After the next daily owner probe** run `manage.py check --database default`.
+   `gdpr.W026` names the mirrors that are still not declared. Declare them and
+   change `DATA_OWNERS_VERSION` again.
+8. **Look at the open erasures**: `mirror_problems` in the status response or the
+   admin names what each one waits for. After the correction:
+   - a closure goes on with the worker's next attempt (at most 24 hours later); a
+     stuck one needs `gdpr_stuck_erasures --redrive <closure id>`;
+   - a request without a closure goes on with the hourly sweep. If it has timed
+     out with owners that never answered, it needs `gdpr_redrive_timeouts`.
+
+   A re-drive asks again; it does not release a hold while the inventory has the
+   same version.
+9. **Review the erasures already completed**; they are not changed, and their
+   `outcome` stays as it was. With the inventory corrected:
+
+   ```
+   manage.py gdpr_audit_mirror_receipts
+   ```
+
+   The main list (exit code 3) has the erasures that completed while the missing
+   service was known here, and those closed under a shared name. A second section
+   (exit code 4 when only it has entries) has those for which nothing says whether
+   the service kept copies at the time: **a mirror that 0.10.0 did not wait for is
+   normally there, so read it.** Erasures that completed before the service first
+   answered here are only counted. A service that joined the fleet later cannot
+   hold those accounts, but one that ran for a while without answering the probe
+   can: then list them with `--include-before-arrival`.
+10. **Drive the listed ones again** by a new request for the same account, in
+    `manage.py shell`:
+
+    ```python
+    from stapel_gdpr.models import ErasureRequest, LegalHold
+    from stapel_gdpr.orchestrator import gdpr_orchestrator
+
+    for source in ErasureRequest.objects.filter(pk__in=[...]):  # --ids-only
+        if LegalHold.is_held(source.subject_key):
+            continue
+        gdpr_orchestrator.request_erasure(
+            source.subject_type, source.subject_key,
+            workspace_id=source.workspace_id, requested_by=source.requested_by,
+            origin="admin", source_request=source,
+        )
+    ```
+
+    It asks every account owner again; they are idempotent. A second request for
+    the same source raises `IntegrityError`. Silent owners:
+    `gdpr_redrive_timeouts`. Once the new request completes, the audit no longer
+    lists the account.
+11. **Rolling back** to 0.10.0 needs no schema change. 0.10.0 then completes
+    erasures by its own rule again: run the audit after returning. Reversing
+    `0009` deletes the per-service receipts and the holds. While the tables exist,
+    0.10.0 cannot delete an `ErasureRequest` row that has such rows; this library
+    never deletes them.
 
 **Erasures open during the upgrade** keep their receipts. A shared part that
 0.10.0 had closed is opened again, and its services are asked again after its
 deadline (`OWNER_TIMEOUT_HOURS`); they answer with zero counts if the copy is
-gone. Until the inventory is right the request stays `erasing` or `timeout` and
-`mirror_problems` names the services. Its closure shows
-`identity_mirror:Timeout` or `identity_mirror:<service>:NotDeclared` in
-`erasure_last_error` and becomes stuck after `ERASURE_MAX_ATTEMPTS`. After the
-correction it goes on by itself; a stuck one needs `gdpr_stuck_erasures --redrive
-<closure id>`, a timed-out request without a closure `gdpr_redrive_timeouts`.
+gone. Until the inventory is right the request stays `erasing` or `timeout`. Its
+closure shows `identity_mirror:Timeout` or `identity_mirror:<service>:NotDeclared`
+in `erasure_last_error` and becomes stuck after `ERASURE_MAX_ATTEMPTS`.
 
-**Erasures already completed** are not changed, and their `outcome` stays as it
-was. With the inventory corrected, list them:
-
-```
-manage.py gdpr_audit_mirror_receipts
-```
-
-Read the list first: a service that joined the fleet later is reported missing
-for older erasures too. An erasure is driven again by a new request for the same
-account, in `manage.py shell`:
-
-```python
-from stapel_gdpr.models import ErasureRequest, LegalHold
-from stapel_gdpr.orchestrator import gdpr_orchestrator
-
-for source in ErasureRequest.objects.filter(pk__in=[...]):  # --ids-only
-    if LegalHold.is_held(source.subject_key):
-        continue
-    gdpr_orchestrator.request_erasure(
-        source.subject_type, source.subject_key,
-        workspace_id=source.workspace_id, requested_by=source.requested_by,
-        origin="admin", source_request=source,
-    )
-```
-
-It asks every account owner again; they are idempotent. A second request for the
-same source raises `IntegrityError`. Silent owners: `gdpr_redrive_timeouts`. Once
-the new request completes, the audit no longer lists the account.
-
-**Rolling back** to 0.10.0 needs no schema change. 0.10.0 then completes erasures
-by its own rule again: run the audit after returning. Reversing `0009` deletes
-the per-service receipts. While the table exists, 0.10.0 cannot delete an
-`ErasureRequest` row that has such receipts; this library never deletes them.
+**Moving from a shared name to own names.** The last probe answer under the
+shared name stays valid for `OWNER_ALIVE_MAX_AGE_HOURS` (48) and does not say who
+sent it. It stops counting at once when `DATA_OWNERS_VERSION` has changed **and**
+`IDENTITY_MIRRORS` is not empty **and** every service in it is a declared owner.
+So set all three together, after every service got its name. Without the list, new
+account erasures are held until that answer is 48 hours old, and those already
+held stay held until the version changes again. A service that still has no name
+answers the next probe under the shared name and holds erasures again.
 
 ### Known limits
 
@@ -128,15 +182,22 @@ the per-service receipts. While the table exists, 0.10.0 cannot delete an
   probe nor sends a receipt cannot be known here: this service does not see other
   services' settings or tables. That includes stapel-core before 0.79.0, which has
   no mirror eraser. `IDENTITY_MIRRORS` is as complete as the host makes it.
-- An alive answer counts for `OWNER_ALIVE_MAX_AGE_HOURS`. A mirror that was
-  switched off with its database kept is forgotten after that.
+- An alive answer older than `OWNER_ALIVE_MAX_AGE_HOURS` holds no new erasure. A
+  mirror that was switched off with its database kept is forgotten after that,
+  and a changed `DATA_OWNERS_VERSION` then also ends the holds it left.
+- `DATA_OWNERS_VERSION` is the only sign of a corrected inventory. Changed
+  settings under the same version do not end the hold of an unnamed service.
 - Two services with the same `STAPEL_SERVICE_NAME` cannot be told apart. The
   shared fallback name is recognised by the app label of *this* project's user
   model; a service with another user model falls back to another name.
 - A receipt is the service's own statement. stapel-core skips a copy it takes for
-  erased already, which it decides by the user name or the e-mail alone: a copy
-  onto which one of the two was written back is confirmed without being erased,
-  also when it is driven again.
+  erased already (`is_tombstoned`), which it decides by the user name or the
+  e-mail alone: a copy onto which one of the two was written back is confirmed
+  without being erased, also when it is driven again.
+- The bus is trusted, as in 0.10.0: neither the owner name nor the sender in a
+  receipt is authenticated.
+- The hourly sweep looks at every held request without a closure, so its work
+  grows with their number.
 
 ## [0.10.0] — 2026-12-23
 

@@ -20,6 +20,7 @@ from stapel_gdpr.models import (
     DataOwnerHealth,
     ErasurePart,
     ErasureRequest,
+    MirrorHold,
     MirrorReceipt,
 )
 from stapel_gdpr.orchestrator import gdpr_orchestrator
@@ -67,9 +68,9 @@ def _run(name, *, owner=None, service=None, fails=False):
     }
 
 
-def _inventory(settings, *owners, **conf):
+def _inventory(settings, *owners, version="mirror-1", **conf):
     settings.STAPEL_GDPR = gdpr_conf(
-        DATA_OWNERS=list(owners), DATA_OWNERS_VERSION="mirror-1", **conf,
+        DATA_OWNERS=list(owners), DATA_OWNERS_VERSION=version, **conf,
     )
 
 
@@ -344,18 +345,7 @@ class TestUndeclared:
             "stapel_core.gdpr.registered_gdpr_owners", lambda: {f"{BARE}:here": ("account",)},
         )
         _inventory(settings, "auth")
-        assert mirrors.undeclared_mirrors(data_owner_report()) == {"here"}
-
-    def test_an_unnamed_undeclared_sender_is_forgotten_when_asked_again(self, settings):
-        _inventory(settings, "auth", f"{BARE}:chat")
-        erasure = _receipt(_erase(), BARE)
-        _receipt(erasure, "auth")
-        assert "service not named" in erasure.mirror_problems[0]
-        assert _expire(erasure).state == ErasureRequest.STATE_TIMEOUT
-        _run("chat")
-        _redrive()
-        assert _fresh(erasure).state == DELETED
-        assert erasure.outcome == ErasureRequest.OUTCOME_COMPLETE
+        assert mirrors.undeclared_mirrors(data_owner_report()) == {"here": "registered"}
 
     def test_the_status_endpoint_names_the_service(self, settings, authed_client, user):
         user.is_staff = True
@@ -365,6 +355,228 @@ class TestUndeclared:
         response = authed_client.get(f"/gdpr/api/v1/erasures/{erasure.pk}")
         assert response.status_code == 200
         assert f"{BARE}:profiles" in response.json()["mirror_problems"][0]
+
+
+# ---------------------------------------------------------------------------
+# What ends a hold
+# ---------------------------------------------------------------------------
+
+
+NOT_NAMED = f"{BARE} (service not named)"
+
+
+@pytest.fixture
+def asked():
+    """Correlation ids of the erasure announcements, in order."""
+    ASKED.clear()
+    yield ASKED
+    ASKED.clear()
+
+
+ASKED: list[str] = []
+subscribe_action(
+    "gdpr.erasure.requested", lambda event: ASKED.append(event.payload["correlation_id"]),
+)
+
+
+@pytest.mark.django_db
+class TestHold:
+    def test_asking_again_does_not_release_an_unnamed_sender(self, settings):
+        _inventory(settings, "auth", f"{BARE}:chat")
+        erasure = _receipt(_erase(), f"{BARE}:users")
+        _receipt(erasure, "auth")
+        assert _expire(erasure).state == ErasureRequest.STATE_TIMEOUT
+        _receipt(erasure, f"{BARE}:chat", "chat")
+        assert erasure.unreceipted_owners == []
+        _redrive()
+        for _ in range(2):
+            sweep_deletion_deadlines()
+        assert _fresh(erasure).state != DELETED
+        assert erasure.outcome != ErasureRequest.OUTCOME_COMPLETE
+        assert erasure.mirror_problems[0].endswith(f": {NOT_NAMED}")
+
+    def test_a_silent_owner_asked_again_does_not_release_it_either(self, settings):
+        _inventory(settings, "auth", f"{BARE}:chat")
+        erasure = _expire(_receipt(_receipt(_erase(), BARE), "auth"))
+        _run("chat")
+        _redrive()
+        assert _fresh(erasure).unreceipted_owners == []
+        assert erasure.state == ERASING
+        assert erasure.mirror_problems[0].endswith(f": {NOT_NAMED}")
+
+    def test_a_new_inventory_opens_a_part_and_asks(self, settings, asked):
+        _inventory(settings, "auth")
+        erasure = _receipt(_receipt(_erase(), BARE), "auth")
+        assert len(asked) == 1
+        _inventory(settings, "auth", f"{BARE}:profiles", version="mirror-2")
+        sweep_deletion_deadlines()
+        assert _fresh(erasure).unanswered_owners == [f"{BARE}:profiles"]
+        assert erasure.mirror_holds.count() == 0
+        assert asked == [erasure.correlation_id] * 2
+        sweep_deletion_deadlines()
+        assert len(asked) == 2
+        assert _receipt(erasure, f"{BARE}:profiles", "profiles").state == DELETED
+        assert erasure.outcome == ErasureRequest.OUTCOME_COMPLETE
+
+    def test_an_owner_declared_since_that_answers_at_once(self, settings):
+        """Its receipt arrives inside the evaluation that asked for it."""
+        _inventory(settings, "auth")
+        erasure = _receipt(_receipt(_erase(), BARE), "auth")
+        _run("profiles")
+        _inventory(settings, "auth", f"{BARE}:profiles", version="mirror-2",
+                   SUBPROCESSORS=[{"name": "p", "window_days": 30}])
+        sweep_deletion_deadlines()
+        assert _fresh(erasure).state == DELETED
+        assert erasure.obligations.count() == 1
+
+    def test_an_owner_that_cannot_be_asked_is_asked_after_its_deadline(self, settings):
+        _inventory(settings, "auth")
+        erasure = _receipt(_receipt(_erase(), BARE), "auth")
+        _inventory(settings, "auth", f"{BARE}:profiles", version="mirror-2")
+        RAISING.append("profiles")
+        try:
+            sweep_deletion_deadlines()
+        finally:
+            RAISING.clear()
+        assert _fresh(erasure).unanswered_owners == [f"{BARE}:profiles"]
+        assert _expire(erasure).state == ErasureRequest.STATE_TIMEOUT
+        _run("profiles")
+        _redrive()
+        assert _fresh(erasure).state == DELETED
+
+    def test_the_own_name_receipt_may_come_before_any_deadline(self, settings):
+        _inventory(settings, "auth", f"{BARE}:chat")
+        erasure = _receipt(_receipt(_erase(), f"{BARE}:users"), "auth")
+        _receipt(erasure, f"{BARE}:chat", "chat")
+        assert erasure.state == ERASING
+        _inventory(settings, "auth", f"{BARE}:chat", f"{BARE}:profiles", version="mirror-2")
+        assert _receipt(erasure, f"{BARE}:profiles", "profiles").state == DELETED
+        assert erasure.outcome == ErasureRequest.OUTCOME_COMPLETE
+
+    def test_the_same_version_releases_nothing(self, settings):
+        """The version is what tells that an operator corrected the inventory."""
+        _inventory(settings, "auth")
+        erasure = _receipt(_receipt(_erase(), BARE), "auth")
+        _inventory(settings, "auth", f"{BARE}:profiles")
+        assert _receipt(erasure, f"{BARE}:profiles", "profiles").state == ERASING
+        assert "DATA_OWNERS_VERSION" in erasure.mirror_problems[0]
+
+    def test_a_timed_out_request_goes_on_by_itself(self, settings):
+        _inventory(settings, "auth", f"{BARE}:chat")
+        erasure = _expire(_receipt(_receipt(_erase(), BARE), "auth"))
+        _receipt(erasure, f"{BARE}:chat", "chat")
+        assert erasure.state == ErasureRequest.STATE_TIMEOUT
+        _inventory(settings, "auth", f"{BARE}:chat", version="mirror-2")
+        sweep_deletion_deadlines()
+        assert _fresh(erasure).state == DELETED
+
+    def test_a_service_still_unnamed_under_the_new_inventory_holds_again(self, settings):
+        _inventory(settings, "auth", f"{BARE}:chat")
+        erasure = _receipt(_receipt(_erase(), BARE), "auth")
+        _inventory(settings, "auth", f"{BARE}:chat", f"{BARE}:profiles", version="mirror-2")
+        _receipt(erasure, BARE)
+        _receipt(erasure, f"{BARE}:chat", "chat")
+        assert _receipt(erasure, f"{BARE}:profiles", "profiles").state == ERASING
+        assert erasure.mirror_holds.get().registry_version == "mirror-2"
+
+    def test_time_does_not_release_a_known_mirror(self, settings):
+        _inventory(settings, "auth")
+        _run("profiles", fails=False)
+        gdpr_orchestrator.probe_data_owners()
+        FLEET["profiles"]["fails"] = True
+        erasure = _receipt(_erase(), "auth")
+        hold = erasure.mirror_holds.get()
+        assert (hold.service, hold.reason, hold.registry_version) == (
+            "profiles", MirrorHold.REASON_ALIVE, "mirror-1",
+        )
+        DataOwnerHealth.objects.update(last_alive_at=timezone.now() - timedelta(hours=49))
+        sweep_deletion_deadlines()
+        assert _fresh(erasure).state == ERASING
+        assert erasure.mirror_problems[0].endswith(f": {BARE}:profiles")
+
+        _inventory(settings, "auth", f"{BARE}:profiles", version="mirror-2")
+        sweep_deletion_deadlines()
+        assert _fresh(erasure).unanswered_owners == [f"{BARE}:profiles"]
+        assert _receipt(erasure, f"{BARE}:profiles", "profiles").state == DELETED
+
+    def test_a_hold_is_taken_when_the_request_opens(self, settings):
+        """The answer may age out before anybody looks at the request again."""
+        _inventory(settings, "auth")
+        _run("profiles")
+        gdpr_orchestrator.probe_data_owners()
+        FLEET.clear()
+        erasure = _erase()
+        DataOwnerHealth.objects.update(last_alive_at=timezone.now() - timedelta(hours=49))
+        assert _receipt(erasure, "auth").state == ERASING
+
+    def test_an_answer_given_while_the_request_was_open_does_not_age_out(self, settings):
+        _inventory(settings, "auth")
+        erasure = _erase()
+        _run("profiles")
+        gdpr_orchestrator.probe_data_owners()
+        DataOwnerHealth.objects.update(last_alive_at=timezone.now() - timedelta(hours=49))
+        ErasureRequest.objects.update(requested_at=timezone.now() - timedelta(hours=60))
+        assert _receipt(_fresh(erasure), "auth").state == ERASING
+
+    def test_another_version_does_not_excuse_a_mirror_still_known(self, settings):
+        _inventory(settings, "auth")
+        _run("profiles")
+        gdpr_orchestrator.probe_data_owners()
+        FLEET.clear()
+        erasure = _receipt(_erase(), "auth")
+        _inventory(settings, "auth", "billing", version="mirror-2")
+        sweep_deletion_deadlines()
+        assert _fresh(erasure).state == ERASING
+        assert erasure.mirror_holds.get().registry_version == "mirror-2"
+
+    def test_the_waiver_still_says_incomplete(self, settings):
+        _inventory(settings, "auth", ALLOW_ERASURE_WITHOUT_RECEIPTS=True)
+        erasure = _receipt(_receipt(_erase(), BARE), "auth")
+        assert (erasure.state, erasure.completeness_waived) == (DELETED, True)
+        assert erasure.outcome == ErasureRequest.OUTCOME_INCOMPLETE
+
+
+@pytest.mark.django_db
+class TestMovingToOwnNames:
+    """The last answers under the shared name are younger than 48 hours."""
+
+    @pytest.fixture(params=["mirror-1", ""], ids=["this release", "0.10.0"])
+    def shared_answer(self, settings, request):
+        _inventory(settings, BARE)
+        _run("chat", owner=BARE, service="")
+        gdpr_orchestrator.probe_data_owners()
+        FLEET.clear()
+        DataOwnerHealth.objects.update(registry_version=request.param)
+
+    def _own_names(self, settings, **conf):
+        _inventory(settings, f"{BARE}:chat", version="mirror-2", **conf)
+
+    def test_it_holds_nothing_once_every_listed_service_is_declared(self, settings, shared_answer):
+        self._own_names(settings, IDENTITY_MIRRORS=["chat"])
+        assert check_undeclared_mirror_answers(databases=["default"]) == []
+        erasure = _erase()
+        assert erasure.mirror_holds.count() == 0
+        assert _receipt(erasure, f"{BARE}:chat", "chat").state == DELETED
+
+    @pytest.mark.parametrize("listed", [[], ["chat", "profiles"]])
+    def test_without_a_complete_list_it_holds(self, settings, shared_answer, listed):
+        self._own_names(settings, IDENTITY_MIRRORS=listed)
+        assert _receipt(_erase(), f"{BARE}:chat", "chat").state == ERASING
+        assert _ids(check_undeclared_mirror_answers(databases=["default"])) == ["gdpr.W026"]
+
+    def test_a_service_still_unnamed_is_found_by_the_next_probe(self, settings, shared_answer):
+        self._own_names(settings, IDENTITY_MIRRORS=["chat"])
+        _run("other", owner=f"{BARE}:users", service="")
+        gdpr_orchestrator.probe_data_owners()
+        assert _receipt(_erase(), f"{BARE}:chat", "chat").state == ERASING
+
+    def test_a_named_undeclared_service_is_not_excused(self, settings):
+        _inventory(settings, f"{BARE}:chat")
+        _run("profiles")
+        gdpr_orchestrator.probe_data_owners()
+        FLEET.clear()
+        self._own_names(settings, IDENTITY_MIRRORS=["chat"])
+        assert _receipt(_erase(), f"{BARE}:chat", "chat").state == ERASING
 
 
 @pytest.mark.django_db
@@ -396,6 +608,57 @@ class TestClosure:
         assert closure.completeness_waived is False
         assert closure.erasure.outcome == ErasureRequest.OUTCOME_COMPLETE
 
+    def test_a_retry_does_not_release_an_unnamed_sender(self, settings, user):
+        _inventory(settings, f"{BARE}:chat")
+        _run("other", owner=f"{BARE}:users", service="")
+        closure = self._closure(user)
+        _expire(closure.erasure)
+        FLEET.clear()
+        _run("chat")
+        for _ in range(3):
+            self._next_run(closure)
+        assert closure.status == AccountClosureRequest.STATUS_DELETING
+        assert _fresh(closure.erasure).unreceipted_owners == []
+        assert closure.erasure_last_error == f"{NOT_NAMED}:NotDeclared"
+
+    def test_a_corrected_host_completes(self, settings, user):
+        _inventory(settings, f"{BARE}:chat")
+        _run("chat")
+        _run("profiles", owner=f"{BARE}:users", service="")
+        closure = self._closure(user)
+        assert closure.erasure_last_error == f"{NOT_NAMED}:NotDeclared"
+        FLEET.clear()
+        _inventory(settings, f"{BARE}:chat", f"{BARE}:profiles", version="mirror-2")
+        _receipt(closure.erasure, f"{BARE}:profiles", "profiles")
+        assert _fresh(closure).status == AccountClosureRequest.STATUS_DELETED
+        assert closure.erasure.outcome == ErasureRequest.OUTCOME_COMPLETE
+
+    def test_a_stuck_closure_completes_when_driven_again(self, settings, user):
+        _inventory(settings, f"{BARE}:chat", ERASURE_MAX_ATTEMPTS=1)
+        _run("chat")
+        _run("profiles", owner=f"{BARE}:users", service="")
+        closure = self._closure(user)
+        self._next_run(closure)
+        assert closure.erasure_stuck_at is not None
+        gdpr_orchestrator.redrive_closure(closure.pk)
+        assert _fresh(closure).status == AccountClosureRequest.STATUS_DELETING
+
+        FLEET.clear()
+        _run("chat")
+        _run("profiles")
+        _inventory(settings, f"{BARE}:chat", f"{BARE}:profiles", version="mirror-2")
+        gdpr_orchestrator.redrive_closure(closure.pk)
+        assert _fresh(closure).status == AccountClosureRequest.STATUS_DELETED
+
+    def test_nobody_is_asked_while_processing_is_off(self, settings, user, asked):
+        _inventory(settings, f"{BARE}:chat")
+        closure = self._closure(user)
+        _inventory(settings, f"{BARE}:chat", f"{BARE}:profiles", version="mirror-2",
+                   ACCOUNT_CLOSURE_PROCESSING_ENABLED=False)
+        _receipt(closure.erasure, f"{BARE}:chat", "chat")
+        assert len(asked) == 1
+        assert _fresh(closure.erasure).unanswered_owners == [f"{BARE}:profiles"]
+
     def test_an_undeclared_mirror_is_the_reason_on_the_closure(self, settings, user):
         _inventory(settings, f"{BARE}:chat")
         _run("chat")
@@ -423,6 +686,34 @@ class TestAlive:
         _run("chat", owner=BARE)
         gdpr_orchestrator.probe_data_owners()
         assert DataOwnerHealth.objects.exclude(last_alive_at=None).count() == 2
+
+    @pytest.mark.parametrize("length", [35, 128, 300])
+    def test_a_long_service_name_is_stored(self, settings, length):
+        _inventory(settings, BARE)
+        _run("long", owner=BARE, service="s" * length)
+        gdpr_orchestrator.probe_data_owners()
+        assert DataOwnerHealth.objects.filter(
+            owner=f"{BARE}:{'s' * length}"[:128], last_alive_at__isnull=False,
+        ).exists()
+
+    def test_the_first_answer_is_kept(self, settings):
+        _inventory(settings, f"{BARE}:chat")
+        _run("chat")
+        gdpr_orchestrator.probe_data_owners()
+        first = DataOwnerHealth.objects.get().first_alive_at
+        assert first is not None
+        gdpr_orchestrator.probe_data_owners()
+        assert DataOwnerHealth.objects.get().first_alive_at == first
+
+    def test_an_earlier_answer_leaves_the_first_one_unknown(self, settings):
+        """Stored by 0.10.0, under the same name or under the shared one."""
+        _inventory(settings, f"{BARE}:chat", f"{BARE}:profiles")
+        for owner in (f"{BARE}:chat", BARE):
+            DataOwnerHealth.objects.create(owner=owner, last_alive_at=timezone.now())
+        _run("chat")
+        _run("profiles")
+        gdpr_orchestrator.probe_data_owners()
+        assert not DataOwnerHealth.objects.exclude(first_alive_at=None).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +810,7 @@ class TestAudit:
         ErasureRequest.objects.filter(subject_key="other").update(state=ERASING)
 
         before = list(ErasurePart.objects.values()), list(ErasureRequest.objects.values())
-        with django_assert_max_num_queries(8) as queries:
+        with django_assert_max_num_queries(10) as queries:
             code, out = self._audit()
         assert not [q for q in queries if not q["sql"].startswith("SELECT")]
         assert before == (list(ErasurePart.objects.values()), list(ErasureRequest.objects.values()))
@@ -527,10 +818,54 @@ class TestAudit:
         assert f"request={absent.pk} " in out and "missing=profiles\n" in out
         assert f"request={shared.pk} " in out and "missing=chat,profiles\n" in out
         assert f"request={whole.pk} " not in out
-        assert "accounts checked: 3; incomplete: 2" in out
-        assert self._audit(ids_only=True)[1].split() == [str(absent.pk), str(shared.pk)]
+        assert "accounts checked: 3; incomplete: 2; arrival unknown: 0" in out
+        assert self._audit(ids_only=True, stderr=StringIO())[1].split() == [str(absent.pk), str(shared.pk)]
         # What a completed request already reports does not change by itself.
         assert shared.outcome == ErasureRequest.OUTCOME_COMPLETE
+
+    def _joined(self, settings, *, first_alive_at):
+        """An erasure 0.10.0 completed; ``new`` was declared a day later."""
+        _inventory(settings, "auth", f"{BARE}:chat", f"{BARE}:new")
+        erasure = self._completed("old", "auth", f"{BARE}:chat")
+        old = timezone.now() - timedelta(days=30)
+        ErasureRequest.objects.update(requested_at=old, completed_at=old)
+        DataOwnerHealth.objects.create(
+            owner=f"{BARE}:new", last_alive_at=timezone.now(), first_alive_at=first_alive_at,
+        )
+        return erasure
+
+    def test_a_service_that_joined_later_is_only_counted(self, settings):
+        erasure = self._joined(settings, first_alive_at=timezone.now() - timedelta(days=1))
+        code, out = self._audit()
+        assert code == 0
+        assert "request=" not in out
+        assert "first answered here: 1 (--include-before-arrival" in out
+        code, out = self._audit(include_before_arrival=True)
+        assert code == 0
+        assert f"request={erasure.pk} " in out and "missing=new\n" in out
+
+    def test_a_service_known_at_the_time_is_in_the_main_list(self, settings):
+        erasure = self._joined(settings, first_alive_at=timezone.now() - timedelta(days=60))
+        code, out = self._audit()
+        assert code == 3 and f"request={erasure.pk} " in out
+
+    def test_an_unknown_arrival_has_a_section_and_a_code_of_its_own(self, settings):
+        erasure = self._joined(settings, first_alive_at=None)
+        code, out = self._audit()
+        assert code == 4
+        head, section = out.split("not known whether")
+        assert "request=" not in head and f"request={erasure.pk} " in section
+        assert "incomplete: 0; arrival unknown: 1" in out
+        assert self._audit(ids_only=True, stderr=StringIO()) == (4, f"{erasure.pk}\n")
+
+    def test_a_shared_name_is_listed_whenever_the_service_arrived(self, settings):
+        """Its services may have answered under that name long before."""
+        _inventory(settings, f"{BARE}:chat", IDENTITY_MIRRORS=["chat"])
+        self._completed("shared", BARE)
+        DataOwnerHealth.objects.create(
+            owner=f"{BARE}:chat", last_alive_at=timezone.now(), first_alive_at=timezone.now(),
+        )
+        assert self._audit()[0] == 3
 
     def test_unknown_services_behind_a_shared_name(self, settings):
         _inventory(settings, BARE)

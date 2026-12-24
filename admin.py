@@ -10,6 +10,7 @@ from .models import (
     ErasurePart,
     ErasureRequest,
     LegalHold,
+    MirrorHold,
     MirrorReceipt,
     ReRegistrationHash,
     SubprocessorObligation,
@@ -21,7 +22,8 @@ from .models import (
 #   hold (setting ``released_at``) is a legitimate, expected staff workflow
 #   through this exact admin — see MODULE.md "Placing/releasing legal holds
 #   -> LegalHold ORM/admin".
-# - AccountClosureRequest / ErasureRequest / ErasurePart / MirrorReceipt / DataExportRequest /
+# - AccountClosureRequest / ErasureRequest / ErasurePart / MirrorReceipt / MirrorHold /
+#   DataExportRequest /
 #   DataExportPart / DataOwnerHealth / SubprocessorObligation /
 #   ReRegistrationHash are all ``@access.ops``: their state machines are owned
 #   entirely by ``GDPROrchestrator`` / scheduled tasks. MODULE.md is explicit —
@@ -102,8 +104,15 @@ class ErasureRequestAdmin(StapelModelAdmin):
 
 @admin.register(MirrorReceipt)
 class MirrorReceiptAdmin(StapelModelAdmin):
-    list_display = ('request', 'owner', 'service', 'undeclared', 'received_at')
-    list_filter  = ('undeclared', 'service')
+    list_display = ('request', 'owner', 'service', 'received_at')
+    list_filter  = ('service',)
+    search_fields = ('request__subject_key', 'request__correlation_id')
+
+
+@admin.register(MirrorHold)
+class MirrorHoldAdmin(StapelModelAdmin):
+    list_display = ('request', 'service', 'reason', 'registry_version', 'held_at')
+    list_filter  = ('reason', 'service')
     search_fields = ('request__subject_key', 'request__correlation_id')
 
 

@@ -455,7 +455,7 @@ class ErasureRequest(models.Model):
             return self.OUTCOME_PENDING
         if self.completeness_waived or self.unreceipted_owners:
             return self.OUTCOME_INCOMPLETE
-        if self.mirror_receipts.filter(undeclared=True).exists():
+        if self.mirror_holds.exists():
             return self.OUTCOME_INCOMPLETE
         if self.closure_id is not None and self.closure.issuer_unconfirmed:
             return self.OUTCOME_INCOMPLETE
@@ -578,9 +578,6 @@ class MirrorReceipt(models.Model):
     receipt_id  = models.CharField(max_length=128, blank=True, default='')
     received_at = models.DateTimeField(default=timezone.now)
     counts      = models.JSONField(default=dict, blank=True)
-    #: True while no declared data owner stands for this service. Such a
-    #: request is not reported complete.
-    undeclared  = models.BooleanField(default=False)
 
     class Meta:
         app_label       = 'gdpr'
@@ -589,6 +586,44 @@ class MirrorReceipt(models.Model):
 
     def __str__(self):
         return f'MirrorReceipt({self.owner}, service={self.service or "?"})'
+
+
+@access.ops
+class MirrorHold(models.Model):
+    """A service that keeps identity copies and that no data owner stood for.
+
+    A request with a hold is not reported complete. Neither time nor asking the
+    owners again releases one; see :func:`stapel_gdpr.mirrors.refresh_holds`.
+    """
+
+    REASON_LISTED     = 'listed'
+    REASON_REGISTERED = 'registered'
+    REASON_ALIVE      = 'alive'
+    REASON_RECEIPT    = 'receipt'
+    REASON_CHOICES = [
+        (REASON_LISTED,     'Listed in IDENTITY_MIRRORS'),
+        (REASON_REGISTERED, 'Registered in this process'),
+        (REASON_ALIVE,      'Answered the owner probe'),
+        (REASON_RECEIPT,    'Sent a receipt'),
+    ]
+
+    #: The erasure held open.
+    request          = models.ForeignKey(ErasureRequest, on_delete=models.CASCADE, related_name='mirror_holds')
+    #: The service. Empty when it did not say its name.
+    service          = models.CharField(max_length=128, blank=True, default='')
+    #: How it became known.
+    reason           = models.CharField(max_length=20, choices=REASON_CHOICES)
+    #: ``DATA_OWNERS_VERSION`` the hold was taken under.
+    registry_version = models.CharField(max_length=64, blank=True, default='')
+    held_at          = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        app_label       = 'gdpr'
+        unique_together = [('request', 'service')]
+        ordering        = ['service']
+
+    def __str__(self):
+        return f'MirrorHold({self.service or "?"}, {self.reason})'
 
 
 @access.ops
@@ -603,7 +638,7 @@ class DataOwnerHealth(models.Model):
     """
 
     #: The declared data owner this row is about.
-    owner                   = models.CharField(max_length=50, unique=True)
+    owner                   = models.CharField(max_length=128, unique=True)
     #: Last gdpr.owner.alive answer. Null means it has never answered one.
     last_alive_at           = models.DateTimeField(null=True, blank=True)
     #: Last time we asked — so "never answered" is distinguishable from
@@ -614,6 +649,12 @@ class DataOwnerHealth(models.Model):
     #: What the owner itself answered with — a disagreement means the
     #: inventory and the code have drifted apart.
     answered_subject_types  = models.JSONField(default=list, blank=True)
+    #: The first answer. Null when it is not known: the owner answered before
+    #: this column existed, or possibly under a name that services shared.
+    first_alive_at          = models.DateTimeField(null=True, blank=True)
+    #: ``DATA_OWNERS_VERSION`` at the last answer; empty also for an answer
+    #: stored before this column existed.
+    registry_version        = models.CharField(max_length=64, blank=True, default='', db_default='')
 
     class Meta:
         app_label = 'gdpr'

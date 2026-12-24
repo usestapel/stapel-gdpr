@@ -1027,24 +1027,29 @@ def check_identity_mirrors(app_configs=None, **kwargs):
 
 def check_undeclared_mirror_answers(app_configs=None, databases=None, **kwargs):
     """``gdpr.W026`` — identity mirrors known only because they answered."""
+    from django.db.models import Q
+
     from . import mirrors
-    from .models import DataOwnerHealth, MirrorReceipt
+    from .models import MirrorHold
 
     report = data_owner_report()
     if report.unconfigured:
         return []
 
     def answered(alias):
-        alive = DataOwnerHealth.objects.using(alias).filter(
-            owner__startswith=mirrors.OWNER_PREFIX, last_alive_at__gte=mirrors.alive_since(),
-        ).values_list("owner", flat=True)
-        receipts = MirrorReceipt.objects.using(alias).filter(undeclared=True).exclude(
+        holds = MirrorHold.objects.using(alias).filter(
+            reason__in=[MirrorHold.REASON_ALIVE, MirrorHold.REASON_RECEIPT],
+        ).exclude(
             # Nobody can say which service it was once the erasure is over.
             service="", request__state="deleted",
-        ).values_list("service", flat=True)
-        return {mirrors.service_in(o) for o in alive if mirrors.is_mirror(o)} | set(receipts)
+        ).exclude(
+            ~Q(registry_version=report.version), service="",
+        ).values_list("service", flat=True).distinct()
+        return {
+            mirrors.service_in(o) for o in mirrors.alive_names(report, using=alias)
+        } | set(holds)
 
-    found = _db_query(databases, MirrorReceipt, answered) or set()
+    found = _db_query(databases, MirrorHold, answered) or set()
     missing = sorted(mirrors.owner_label(s) for s in found - mirrors.covered_services(report))
     if not missing:
         return []
@@ -1053,10 +1058,11 @@ def check_undeclared_mirror_answers(app_configs=None, databases=None, **kwargs):
             "Services that are not declared data owners answer as identity "
             f"mirrors: {', '.join(missing)}.",
             hint=(
-                "They keep a copy of the user row. No account erasure completes "
-                "while they answer the probe undeclared. Add the names to "
-                'STAPEL_GDPR["DATA_OWNERS"]; for a service that is not named, set '
-                "its STAPEL_SERVICE_NAME first. Then review earlier erasures with "
+                "They keep a copy of the user row, and account erasures are held "
+                "open for them (mirror_problems). Add the names to "
+                'STAPEL_GDPR["DATA_OWNERS"] and change DATA_OWNERS_VERSION; for a '
+                "service that is not named, set its STAPEL_SERVICE_NAME first. "
+                "Then review earlier erasures with "
                 "`manage.py gdpr_audit_mirror_receipts`."
             ),
             id="gdpr.W026",
