@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.10.3] — 2026-12-24
 
 patch, with **a migration and a changed default**: accounts are no longer closed
 because nobody used them, unless the host asks for it.
@@ -141,6 +141,9 @@ Closures opened by the user, by staff or by the host are not affected.
   overwritten with an earlier one after a clock was set back.
 - A deactivation that begins and ends between two runs is not noticed. The letter
   then still counts, for at most 44 days.
+- Where the closure itself fails on every run, or a veto comes and goes, a new final
+  letter goes out each time the last one is more than 44 days old. The failure is
+  logged and counted as `failed`.
 - The letters still carry no link to cancel, and a sign-in does not cancel.
 
 ## [0.10.2] — 2026-12-24
